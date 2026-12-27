@@ -2,9 +2,8 @@
 
 Firmware for the ESP32-2432S028 "Cheap Yellow Display" (CYD) that receives the
 v1 metrics POST described in [`../docs/protocol.md`](../docs/protocol.md), keeps
-the latest sample and a 300-slot history, and shows a small receiver-state
-screen built with LVGL 9.6.1 and lvgl_theme_shadcn 0.5.3. This is the receiver
-foundation: the overview metrics page is not part of it.
+the latest sample and a 300-slot history, and shows a single overview metrics
+page (CPU, MEM, DISK, NET) built with LVGL 9.6.1 and lvgl_theme_shadcn 0.5.3.
 
 ## Files
 
@@ -48,9 +47,10 @@ FQBN='esp32:esp32:esp32:PartitionScheme=huge_app,UploadSpeed=460800'
 
 `-DLV_CONF_INCLUDE_SIMPLE` with `-I.../firmware/cheap-mac-monitor` makes LVGL
 use the `lv_conf.h` in this repository rather than another copy.
-`LV_MEM_SIZE` is set to 44 KiB, chosen to leave static DRAM margin on the
-no-PSRAM ESP32; lower it to 40 KiB in `cheap-mac-monitor/lv_conf.h` if a
-different core or library set ever overflows the link.
+`LV_MEM_SIZE` is set to 48 KiB for the overview widgets and charts, chosen to
+leave static DRAM margin on the no-PSRAM ESP32; lower it to 44 KiB in
+`cheap-mac-monitor/lv_conf.h` if a different core or library set ever overflows
+the link.
 
 ## Flash
 
@@ -134,19 +134,143 @@ Receiver state details:
 
 ## Screen
 
-- Header: title "macOS metrics", a status label (Online, Offline or No data)
-  and a theme button (Light in dark mode, Dark in light mode) that toggles the
-  zinc palette, persists the choice and logs `theme light` or `theme dark`.
-- Online: a latest-values card with CPU, MEM, DISK and NET rows. The NET value
-  is `RX <rate> | TX <rate>`; when the sample carries a network interface name,
-  a small muted line below it reads `interface <name>`. Missing values show an
-  ASCII `-` instead of zero, parts of a row are separated by ` | `, and rates
-  are SI (1000-based) with one decimal for KB/s, MB/s and GB/s, and bytes per
-  second below 1000.
-- Offline (no accepted data for 3 s) or no samples yet: an opaque overlay card
-  replaces the latest-values card. It shows "No samples yet. Waiting for the
-  host." or "No metrics for N s.", plus "last sample seq N" when the last
-  sample carries a sequence number.
+- Header (320x32): title "macOS metrics", a small muted status label
+  ("Online", "Offline" or "No data") and a theme button ("Light" in dark mode,
+  "Dark" in light mode). The theme button and `/api/settings` use the same
+  saved `theme` key and log `theme light` or `theme dark`.
+- Palette: zinc base with blue accent, dark (default) and light palettes built
+  with `lv_theme_shadcn_palette_make` (base zinc, accent blue). Switching the
+  theme updates the theme, chart series colors, bar fills, stacked segments
+  and the destructive level label.
+
+### Layout
+
+- Online: four shadcn CARD cards in a 2x2 grid, non-scrollable and
+  non-clickable, pad_all 4 (content box 144 px wide; 100 px tall on top, 80 px
+  tall on bottom):
+  - CPU: x=4, y=35, w=154, h=110 (top-left)
+  - MEM: x=162, y=35, w=154, h=110 (top-right)
+  - DISK: x=4, y=148, w=154, h=90 (bottom-left)
+  - NET: x=162, y=148, w=154, h=90 (bottom-right)
+- Offline (no accepted POST for 3 s) or no samples yet: the four cards are
+  hidden so stale or zero values are never shown, and an opaque CARD overlay
+  covers the whole card area (x=4, y=35, w=312, h=203). It shows the H1
+  heading "Offline", the detail "No samples yet. Waiting for the host." before
+  the first sample or "No metrics for N s." after it, and "last sample seq N"
+  when the last sample carries a sequence number.
+
+### Sparkline charts and history window
+
+- Four transparent, non-clickable sparkline objects are drawn by an
+  `LV_EVENT_DRAW_MAIN` callback instead of `lv_chart`:
+  - CPU: 144x30 at (0,32) in the CPU card
+  - MEM: 144x20 at (0,30) in the MEM card
+  - DISK: 144x18 at (0,37) in the DISK card
+  - NET: 144x18 at (0,37) in the NET card
+- Six heap-allocated 300-point int32 arrays (CPU total, memory pressure, disk
+  read/write, net receive/transmit; 6 x 300 = 7,200 bytes, allocated once at
+  setup) hold the values from `MetricsStore`'s 300-slot (5 minute) ring.
+  Index 0 is the oldest sample (left edge) and index 299 the newest (right
+  edge). The window is aligned right to now: index 0 reads
+  `slot_at_offset(now_ms, 299)` and index 299 reads
+  `slot_at_offset(now_ms, 0)`. Each chart's current Y maximum (plot units) is
+  kept in a global.
+- Gap semantics: a missing slot or an unavailable series in a slot is
+  `LV_CHART_POINT_NONE` and is never zero-filled. A measured zero plots at the
+  bottom row inside the chart.
+- Rendering: the draw callback reads the active palette at draw time (series
+  colors `chart[0]`/`chart[1]`, faint `border` grid lines at top, middle and
+  bottom), maps the 300 slots to the pixel columns of the widget width (at
+  144 px, column `x` covers slots
+  `iStart = (x*300 + 143) / 144` through
+  `iEnd = min(299, ((x+1)*300 + 143) / 144 - 1)`, so each column holds 2-3
+  contiguous slots and the newest values are in the rightmost column), takes
+  the maximum available value per column (skipping gaps), and maps value `v`
+  to `y = bottom - (v * (bottom - top) + yMax/2) / yMax`, clamped to
+  `[top, bottom]` (`top = coords.y1`, `bottom = coords.y2`). Adjacent columns
+  with values are joined by a 2 px line with rounded ends. A column with a
+  value but no adjacent predecessor (the first data column or the column
+  after a gap) gets a 3x3 dot marker, so isolated samples and measured zeros
+  are visible. Empty columns break the line: no line is drawn across gaps,
+  and there is no zero-fill. The draw callback does no allocation, logging or
+  recursion.
+- Charts are refilled and invalidated (`lv_obj_invalidate`) when a new sample
+  is accepted, on an online transition, and on a theme switch; not on every
+  loop iteration. `applyPaletteToWidgets` invalidates the four chart objects.
+
+### Cards
+
+- CPU (top-left): muted title "CPU"; headline H2 percent from `cpu_total_x10`
+  with one decimal (for example `35.2%`, `-` when unavailable); right small
+  `<N> cores` when `cpu` with cores is present; CPU total history chart with
+  fixed 0-100% scale label `0-100% 5m` on the title row. Below the chart is a
+  per-core strip: one cell per core (vertical muted track with primary fill
+  proportional to 0..100), one row for up to 16 cores, two rows for 17..32;
+  a measured 0 shows only the track, an unavailable core (`0xFF`) shows no
+  cell, and the strip is hidden when cores are unavailable. Cells have no
+  numeric labels.
+- MEM (top-right): muted title "MEM"; headline H2 `mem_pct` with right small
+  level name `normal`, `warning` or `critical` (level 0/1/2; warning and
+  critical use the destructive color, `-` when unavailable); memory pressure
+  history chart with fixed Y 0..100 and scale label `0-100% 5m`; a 144x8
+  stacked bar for app/wired/compressed using palette `chart[0..2]`, normalized
+  by the sum of available values (a missing field adds 0 width and shows `-`
+  in its legend; all missing or all zero leaves the bar empty, with no fake
+  data); compact SI legend lines `app <a> wired <w>`, `comp <c>` and
+  `swap ...`.
+  - Swap: when `swap_total > 0` and used is available,
+    `swap <used>/<total>`; when `swap_total == 0` and used is available,
+    `swap <used>` (no ratio or division); when swap used or total is missing,
+    `swap -`.
+- DISK (bottom-left): muted title "DISK"; headline 16 px `R <rate>` from
+  `disk_r`; small line `W <rate>` from `disk_w` plus right-aligned
+  `<rops>/<wops> op/s` with compact ops; read/write history chart (2 series,
+  gap-aware, adaptive Y scale); visible scale label `max <rate> 5m`, or
+  `no data 5m` when the window has no values; free-space bar 144x6 whose fill
+  is the free fraction `free/total` clamped to 0..100% (no fill when
+  `total == 0` or either value is missing, never 0/0) and a small caption
+  `free <free> of <total>` when `total > 0`, else `free <free>` or `free -`.
+- NET (bottom-right): muted title "NET"; headline 16 px `RX <rate>` from
+  `net_rx`; small line `TX <rate>` from `net_tx` plus the interface name
+  right-aligned, truncated to at most 10 characters (longer names keep the
+  first 8 and add `..`, `-` when unavailable); receive/transmit history chart
+  (2 series, gap-aware, adaptive Y scale) with visible scale label
+  `max <rate> 5m` or `no data 5m`; small footer `pkts/s <rpk>/<tpk>` with
+  compact packet counts.
+
+### Adaptive scale and formatting
+
+- DISK and NET adaptive scale: scan the visible 300-slot window for the
+  maximum of the plotted raw series (`r`/`w` or `rx`/`tx`, skipping gaps) and
+  pick the smallest nice ceiling from mantissas {1, 2, 5} x 10^n that is at
+  least the maximum, with a minimum of 1000 B/s (for example 123456 -> 200000).
+  The chart values are int32: the plot factor is 1 when the ceiling is at most
+  1,000,000,000, otherwise 1000 (rates reach 1e12); the chart's Y maximum in
+  plot units is ceiling / factor. The scale label is
+  `max <formatRate(ceiling)> 5m`. If every value in the window is a measured
+  zero, the ceiling is 1000 B/s (`max 1.0 KB/s 5m`) and zeros plot at the
+  bottom row. If the window has no available values at all, the label is
+  `no data 5m` and the Y maximum is 1000 (plot units).
+- Rates are SI (1000-based), rounded half-up and carried into the next unit
+  at 1000: B/s as an integer below 1000, then KB/s, MB/s, GB/s and TB/s with
+  one decimal (for example 1790122 -> `1.8 MB/s`, 3456788 -> `3.5 MB/s`,
+  173456 -> `173.5 KB/s`, 123456 -> `123.5 KB/s`, 999960 -> `1.0 MB/s`,
+  1e12 -> `1.0 TB/s`).
+- Compact SI byte counts (legends) are rounded half-up with carry to the next
+  unit: units B, K, M, G, T, P; choose the largest unit whose scaled value is
+  below 1000; values below 10 get one decimal, 10 and above are integers, at
+  most 5 characters (`0B`, `512B`, `1.2K`, `12K`, `123K`, `1.2M`, `12M`,
+  `123M`, `1.2G`, `12G`, `123G`, `1.2T`, `12T`, `123T`, `1.2P`, `9.0P`;
+  999.6M rounds to `1.0G`, 12.345G to `12G`, and 2^53 to `9.0P`).
+- Compact ops and packet counts are rounded half-up with carry: plain integer
+  below 1000, otherwise k, M or G with one decimal below 10 and an integer at
+  10 and above (`999`, `1.2k`, `12k`, `123k`, `1.2M`, `1.2G`).
+- Missing values everywhere show an ASCII `-`, never 0. When a small-font row
+  would overflow the 144 px content box (for example a long rate next to ops),
+  the letter spacing is tightened slightly so both texts stay visible.
+- Sparklines use palette `chart[0..]` series colors, the memory stacked bar
+  uses `chart[0..2]`, and bars (per-core cells, free-space bar) use the theme
+  bar track and primary fill.
 
 ## Trying it
 
@@ -160,3 +284,7 @@ curl http://crd.local/debug
 `tools/fake_sender.py` can send contract scenarios to a board
 (`--url http://crd.local/metrics`) or run a mock receiver on `127.0.0.1`; see
 `docs/protocol.md`.
+
+When testing on the board, the UI refresh is gated at 250 ms and
+`/screen.bmp` blocks the loop while it reads the display, so wait about 0.5 s
+after a POST before requesting a screenshot.

@@ -1,8 +1,9 @@
 // cheap-mac-monitor receiver firmware for the ESP32-2432S028 (CYD).
 //
 // Receives the v1 metrics POST (see docs/protocol.md), keeps the latest
-// sample and a 300-slot history in MetricsStore, and shows a minimal
-// receiver-state screen built with LVGL 9.6 and lvgl_theme_shadcn.
+// sample and a 300-slot history in MetricsStore, and shows a single
+// overview dashboard (CPU, MEM, DISK, NET) built with LVGL 9.6 and
+// lvgl_theme_shadcn.
 //
 // HTTP API, port 80, JSON replies unless noted:
 //   POST /metrics       raw JSON body, at most 1024 bytes
@@ -54,6 +55,17 @@
 #define WIFI_RETRY_MS 20000
 #define BOOT_JOIN_MS 12000
 #define IMPROV_JOIN_MS 20000
+
+// Overview layout (320x240): 2x2 cards inside the area under the 32 px header.
+#define CARD_X1 4
+#define CARD_X2 162
+#define CARD_W 154
+#define CARD_TOP_Y 35
+#define CARD_TOP_H 110
+#define CARD_BOT_Y 148
+#define CARD_BOT_H 90
+#define CARD_PAD 4
+#define CARD_CONTENT_W 144  // 154 - 2 * (1 px border + 4 px pad)
 
 // RGB LED, active low (off = HIGH).
 #define LED_RED 4
@@ -110,17 +122,73 @@ static volatile bool uiDirty = true;
 static char lastTap[40] = "none";
 static char lastAction[40] = "boot";
 
+// Zinc base with blue accent, dark and light; built once in setup().
+static lv_theme_shadcn_palette_t palDark;
+static lv_theme_shadcn_palette_t palLight;
+
+static const lv_theme_shadcn_palette_t *activePalette(void) {
+  return themeLight ? &palLight : &palDark;
+}
+
+// Header
 static lv_obj_t *statusLabel;
 static lv_obj_t *themeBtnLabel;
-static lv_obj_t *latestCard;
+// Offline overlay
 static lv_obj_t *offlinePanel;
-static lv_obj_t *cpuValue;
-static lv_obj_t *memValue;
-static lv_obj_t *diskValue;
-static lv_obj_t *netValue;
-static lv_obj_t *netIfLabel;
 static lv_obj_t *offlineDetail;
 static lv_obj_t *offlineSeq;
+// Cards
+static lv_obj_t *cpuCard;
+static lv_obj_t *memCard;
+static lv_obj_t *diskCard;
+static lv_obj_t *netCard;
+// Custom-drawn sparkline ids and current Y maxima (plot units).
+enum { CHART_CPU = 0, CHART_MEM, CHART_DISK, CHART_NET, CHART_COUNT };
+static int32_t chartYMax[CHART_COUNT] = {1000, 100, 1000, 1000};
+// CPU card
+static lv_obj_t *cpuValueLabel;
+static lv_obj_t *cpuCoresLabel;
+static lv_obj_t *cpuScaleLabel;
+static lv_obj_t *cpuChart;
+static lv_obj_t *coreBars[cmm::kMaxCores];
+// MEM card
+static lv_obj_t *memValueLabel;
+static lv_obj_t *memLevelLabel;
+static lv_obj_t *memScaleLabel;
+static lv_obj_t *memChart;
+static lv_obj_t *memBar;
+static lv_obj_t *memSeg[3];
+static lv_obj_t *memLegendApp;
+static lv_obj_t *memLegendComp;
+static lv_obj_t *memLegendSwap;
+static int uiMemLevel = -1;
+// DISK card
+static lv_obj_t *diskValueLabel;
+static lv_obj_t *diskWLabel;
+static lv_obj_t *diskOpsLabel;
+static lv_obj_t *diskScaleLabel;
+static lv_obj_t *diskChart;
+static lv_obj_t *diskFreeBar;
+static lv_obj_t *diskFreeLabel;
+// NET card
+static lv_obj_t *netValueLabel;
+static lv_obj_t *netTxLabel;
+static lv_obj_t *netIfLabel;
+static lv_obj_t *netPktsLabel;
+static lv_obj_t *netScaleLabel;
+static lv_obj_t *netChart;
+
+// External chart arrays, 6 x 300 int32 (7200 B), malloc'd in setup().
+enum {
+  HIST_CPU,
+  HIST_MEM,
+  HIST_DISK_R,
+  HIST_DISK_W,
+  HIST_NET_RX,
+  HIST_NET_TX,
+  HIST_COUNT
+};
+static int32_t *hist[HIST_COUNT];
 
 // Last accepted raw body, for /debug.
 static char lastRaw[cmm::kMaxBody + 1];
@@ -255,11 +323,36 @@ static void loadTheme(void) {
   p.end();
 }
 
+// Colour that is not theme-styled (chart series, bar fills, stacked segments,
+// level label) is set locally, so it must be re-applied on every theme switch.
+static void setLevelLabelColor(int level) {
+  if (!memLevelLabel) return;
+  const lv_theme_shadcn_palette_t *pal = activePalette();
+  lv_color_t c = (level == 1 || level == 2) ? pal->destructive : pal->muted_fg;
+  lv_obj_set_style_text_color(memLevelLabel, c, 0);
+}
+
+static void applyPaletteToWidgets(const lv_theme_shadcn_palette_t *pal) {
+  // Sparklines read their colors from activePalette() at draw time; redraw
+  // them now so a theme switch is visible immediately.
+  if (cpuChart) lv_obj_invalidate(cpuChart);
+  if (memChart) lv_obj_invalidate(memChart);
+  if (diskChart) lv_obj_invalidate(diskChart);
+  if (netChart) lv_obj_invalidate(netChart);
+  // Bars (per-core cells, disk free space) use the theme bar styles, so the
+  // palette switch restyles their track and primary fill on its own.
+  if (memBar) lv_obj_set_style_bg_color(memBar, pal->muted, 0);
+  for (int i = 0; i < 3; i++) {
+    if (memSeg[i]) lv_obj_set_style_bg_color(memSeg[i], pal->chart[i], 0);
+  }
+  setLevelLabelColor(uiMemLevel);
+}
+
 // Applies the palette for themeLight and logs it. LVGL only, so runs on the loop task.
 static void applyTheme(void) {
-  const lv_theme_shadcn_palette_t *pal =
-      themeLight ? lv_theme_shadcn_palette_zinc_light() : lv_theme_shadcn_palette_zinc_dark();
+  const lv_theme_shadcn_palette_t *pal = activePalette();
   lv_theme_shadcn_set_palette(disp, pal);
+  applyPaletteToWidgets(pal);
   if (themeBtnLabel) lv_label_set_text(themeBtnLabel, themeLight ? "Dark" : "Light");
   Serial.printf("theme %s\n", themeLight ? "light" : "dark");
   uiDirty = true;
@@ -283,7 +376,207 @@ static lv_obj_t *makeLabel(lv_obj_t *parent, lv_theme_shadcn_text_t role, int x,
   return l;
 }
 
+// Label spanning the card content width, text aligned to the right edge.
+static lv_obj_t *makeRightLabel(lv_obj_t *parent, lv_theme_shadcn_text_t role, int y,
+                                const char *text) {
+  lv_obj_t *l = makeLabel(parent, role, 0, y, text);
+  lv_obj_set_width(l, CARD_CONTENT_W);
+  lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_RIGHT, 0);
+  return l;
+}
+
+// Flat, borderless, unscrollable box for the memory stacked bar.
+static lv_obj_t *makeFlatBox(lv_obj_t *parent, int x, int y, int w, int h, lv_color_t color,
+                             int radius) {
+  lv_obj_t *o = lv_obj_create(parent);
+  lv_obj_set_pos(o, x, y);
+  lv_obj_set_size(o, w, h);
+  lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_pad_all(o, 0, 0);
+  lv_obj_set_style_border_width(o, 0, 0);
+  lv_obj_set_style_radius(o, radius, 0);
+  lv_obj_set_style_bg_color(o, color, 0);
+  return o;
+}
+
+static lv_obj_t *makeCard(lv_obj_t *scr, int x, int y, int w, int h) {
+  lv_obj_t *card = lv_obj_create(scr);
+  lv_theme_shadcn_set_surface(card, LV_THEME_SHADCN_SURFACE_CARD);
+  lv_obj_set_pos(card, x, y);
+  lv_obj_set_size(card, w, h);
+  lv_obj_set_style_pad_all(card, CARD_PAD, 0);
+  lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_remove_flag(card, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_flag(card, LV_OBJ_FLAG_HIDDEN);  // hidden until online
+  return card;
+}
+
+// Draws one sparkline: faint grid, then a 2 px line per series. The 300
+// slots are mapped to the widget width so each pixel column holds 2-3
+// contiguous slots and is drawn at their maximum; columns with no value are
+// gaps (the line breaks), and a value with no adjacent predecessor (first
+// value or after a gap) gets a 3x3 dot so single samples and zeros show.
+static void sparkDrawCb(lv_event_t *e) {
+  if (lv_event_get_code(e) != LV_EVENT_DRAW_MAIN) return;
+  lv_obj_t *obj = lv_event_get_current_target_obj(e);
+  lv_layer_t *layer = lv_event_get_layer(e);
+  int id = (int)(intptr_t)lv_event_get_user_data(e);
+  if (!obj || !layer || id < 0 || id >= CHART_COUNT) return;
+
+  const lv_theme_shadcn_palette_t *pal = activePalette();
+  const int32_t *ser[2] = {NULL, NULL};
+  int nSeries = 1;
+  switch (id) {
+    case CHART_CPU:
+      ser[0] = hist[HIST_CPU];
+      break;
+    case CHART_MEM:
+      ser[0] = hist[HIST_MEM];
+      break;
+    case CHART_DISK:
+      ser[0] = hist[HIST_DISK_R];
+      ser[1] = hist[HIST_DISK_W];
+      nSeries = 2;
+      break;
+    default:
+      ser[0] = hist[HIST_NET_RX];
+      ser[1] = hist[HIST_NET_TX];
+      nSeries = 2;
+      break;
+  }
+  int32_t yMax = chartYMax[id];
+  if (yMax <= 0) yMax = 1;
+
+  lv_area_t coords;
+  lv_obj_get_coords(obj, &coords);
+  const int32_t top = coords.y1;
+  const int32_t bottom = coords.y2;
+  const int32_t span = bottom - top;
+  const int32_t W = coords.x2 - coords.x1 + 1;
+  if (W <= 0 || span < 0) return;
+  const int32_t S = (int32_t)cmm::kHistorySlots;
+
+  lv_draw_line_dsc_t gd;
+  lv_draw_line_dsc_init(&gd);
+  gd.base.layer = layer;
+  gd.color = pal->border;
+  gd.width = 1;
+  gd.opa = LV_OPA_COVER;
+  gd.round_start = 0;
+  gd.round_end = 0;
+  int32_t gy[3] = {top, top + span / 2, bottom};
+  for (int g = 0; g < 3; g++) {
+    gd.p1.x = coords.x1;
+    gd.p1.y = gy[g];
+    gd.p2.x = coords.x2;
+    gd.p2.y = gy[g];
+    lv_draw_line(layer, &gd);
+  }
+
+  for (int s = 0; s < nSeries; s++) {
+    const int32_t *a = ser[s];
+    if (!a) continue;
+    const lv_color_t color = pal->chart[s & 1];
+    lv_draw_line_dsc_t ld;
+    lv_draw_line_dsc_init(&ld);
+    ld.base.layer = layer;
+    ld.color = color;
+    ld.width = 2;
+    ld.opa = LV_OPA_COVER;
+    ld.round_start = 1;
+    ld.round_end = 1;
+    lv_draw_rect_dsc_t rd;
+    lv_draw_rect_dsc_init(&rd);
+    rd.base.layer = layer;
+    rd.bg_color = color;
+    rd.bg_opa = LV_OPA_COVER;
+    rd.border_width = 0;
+    rd.radius = 0;
+
+    bool havePrev = false;
+    int32_t prevX = 0;
+    int32_t prevY = 0;
+    for (int32_t x = 0; x < W; x++) {
+      int32_t iStart = (int32_t)(((int64_t)x * S + (W - 1)) / W);
+      int32_t iEnd = (int32_t)(((int64_t)(x + 1) * S + (W - 1)) / W) - 1;
+      if (iStart < 0) iStart = 0;
+      if (iEnd > S - 1) iEnd = S - 1;
+      bool any = false;
+      int32_t best = 0;
+      for (int32_t i = iStart; i <= iEnd; i++) {
+        int32_t v = a[i];
+        if (v == LV_CHART_POINT_NONE) continue;
+        if (!any || v > best) {
+          best = v;
+          any = true;
+        }
+      }
+      if (!any) {
+        havePrev = false;
+        continue;
+      }
+      if (best < 0) best = 0;
+      if (best > yMax) best = yMax;
+      int32_t y = bottom - (int32_t)(((int64_t)best * span + yMax / 2) / yMax);
+      if (y < top) y = top;
+      if (y > bottom) y = bottom;
+      int32_t absX = coords.x1 + x;
+      if (havePrev && prevX == x - 1) {
+        ld.p1.x = coords.x1 + prevX;
+        ld.p1.y = prevY;
+        ld.p2.x = absX;
+        ld.p2.y = y;
+        lv_draw_line(layer, &ld);
+      } else {
+        lv_area_t da;
+        da.x1 = (absX - 1 < coords.x1) ? coords.x1 : absX - 1;
+        da.x2 = (absX + 1 > coords.x2) ? coords.x2 : absX + 1;
+        da.y1 = (y - 1 < top) ? top : y - 1;
+        da.y2 = (y + 1 > bottom) ? bottom : y + 1;
+        lv_draw_rect(layer, &rd, &da);
+      }
+      havePrev = true;
+      prevX = x;
+      prevY = y;
+    }
+  }
+}
+
+// A transparent, non-clickable sparkline object for one history chart.
+static lv_obj_t *makeSpark(lv_obj_t *parent, int x, int y, int w, int h, int id) {
+  lv_obj_t *o = lv_obj_create(parent);
+  lv_theme_shadcn_set_surface(o, LV_THEME_SHADCN_SURFACE_TRANSPARENT);
+  lv_obj_set_pos(o, x, y);
+  lv_obj_set_size(o, w, h);
+  lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(o, sparkDrawCb, LV_EVENT_DRAW_MAIN, (void *)(intptr_t)id);
+  return o;
+}
+
+// Bar cells use the theme's bar styles (muted track, primary fill), so they
+// restyle with the palette and need no per-object local style properties.
+static lv_obj_t *makeBar(lv_obj_t *parent, int x, int y, int w, int h) {
+  lv_obj_t *b = lv_bar_create(parent);
+  lv_obj_set_pos(b, x, y);
+  lv_obj_set_size(b, w, h);
+  lv_bar_set_range(b, 0, 100);
+  lv_bar_set_value(b, 0, LV_ANIM_OFF);
+  lv_obj_remove_flag(b, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+  return b;
+}
+
+static lv_obj_t *makeCoreBar(lv_obj_t *parent, int i) {
+  lv_obj_t *b = makeBar(parent, (i % 16) * 9, 68, 7, 16);
+  lv_bar_set_orientation(b, LV_BAR_ORIENTATION_VERTICAL);
+  lv_obj_add_flag(b, LV_OBJ_FLAG_HIDDEN);
+  return b;
+}
+
 static void buildUI(void) {
+  const lv_theme_shadcn_palette_t *pal = activePalette();
   lv_obj_t *scr = lv_screen_active();
   lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_set_style_pad_all(scr, 0, 0);
@@ -310,136 +603,571 @@ static void buildUI(void) {
   lv_label_set_text(themeBtnLabel, themeLight ? "Dark" : "Light");
   lv_obj_center(themeBtnLabel);
 
-  // Latest-values card, shown while online.
-  latestCard = lv_obj_create(scr);
-  lv_theme_shadcn_set_surface(latestCard, LV_THEME_SHADCN_SURFACE_CARD);
-  lv_obj_set_pos(latestCard, 8, 38);
-  lv_obj_set_size(latestCard, 304, 194);
-  lv_obj_remove_flag(latestCard, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_remove_flag(latestCard, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_add_flag(latestCard, LV_OBJ_FLAG_HIDDEN);  // hidden until online
+  // ---- CPU card (top-left)
+  cpuCard = makeCard(scr, CARD_X1, CARD_TOP_Y, CARD_W, CARD_TOP_H);
+  makeLabel(cpuCard, LV_THEME_SHADCN_TEXT_MUTED, 0, 0, "CPU");
+  cpuScaleLabel = makeRightLabel(cpuCard, LV_THEME_SHADCN_TEXT_MUTED, 0, "0-100% 5m");
+  cpuValueLabel = makeLabel(cpuCard, LV_THEME_SHADCN_TEXT_H2, 0, 10, "-");
+  cpuCoresLabel = makeRightLabel(cpuCard, LV_THEME_SHADCN_TEXT_MUTED, 14, "");
+  lv_obj_add_flag(cpuCoresLabel, LV_OBJ_FLAG_HIDDEN);
+  cpuChart = makeSpark(cpuCard, 0, 32, CARD_CONTENT_W, 30, CHART_CPU);
+  for (int i = 0; i < cmm::kMaxCores; i++) coreBars[i] = makeCoreBar(cpuCard, i);
 
-  static const char *rowNames[4] = {"CPU", "MEM", "DISK", "NET"};
-  lv_obj_t **rowValues[4] = {&cpuValue, &memValue, &diskValue, &netValue};
-  for (int i = 0; i < 4; i++) {
-    makeLabel(latestCard, LV_THEME_SHADCN_TEXT_MUTED, 12, 8 + i * 38, rowNames[i]);
-    *rowValues[i] = makeLabel(latestCard, LV_THEME_SHADCN_TEXT_DEFAULT, 64, 8 + i * 38, "-");
+  // ---- MEM card (top-right)
+  memCard = makeCard(scr, CARD_X2, CARD_TOP_Y, CARD_W, CARD_TOP_H);
+  makeLabel(memCard, LV_THEME_SHADCN_TEXT_MUTED, 0, 0, "MEM");
+  memScaleLabel = makeRightLabel(memCard, LV_THEME_SHADCN_TEXT_MUTED, 0, "0-100% 5m");
+  memValueLabel = makeLabel(memCard, LV_THEME_SHADCN_TEXT_H2, 0, 10, "-");
+  memLevelLabel = makeRightLabel(memCard, LV_THEME_SHADCN_TEXT_MUTED, 14, "-");
+  memChart = makeSpark(memCard, 0, 30, CARD_CONTENT_W, 20, CHART_MEM);
+  memBar = makeFlatBox(memCard, 0, 52, CARD_CONTENT_W, 8, pal->muted, 2);
+  for (int i = 0; i < 3; i++) {
+    memSeg[i] = makeFlatBox(memBar, 0, 0, 0, 8, pal->chart[i], 0);
+    lv_obj_add_flag(memSeg[i], LV_OBJ_FLAG_HIDDEN);
   }
-  // Interface name from the sample, on its own line under the NET row.
-  netIfLabel = makeLabel(latestCard, LV_THEME_SHADCN_TEXT_MUTED, 64, 146, "");
-  lv_obj_add_flag(netIfLabel, LV_OBJ_FLAG_HIDDEN);
+  memLegendApp = makeLabel(memCard, LV_THEME_SHADCN_TEXT_SMALL, 0, 62, "app - wired -");
+  memLegendComp = makeLabel(memCard, LV_THEME_SHADCN_TEXT_SMALL, 0, 74, "comp -");
+  memLegendSwap = makeLabel(memCard, LV_THEME_SHADCN_TEXT_SMALL, 0, 86, "swap -");
 
-  // Offline overlay: same body rect, opaque CARD surface, drawn over the card.
+  // ---- DISK card (bottom-left)
+  diskCard = makeCard(scr, CARD_X1, CARD_BOT_Y, CARD_W, CARD_BOT_H);
+  makeLabel(diskCard, LV_THEME_SHADCN_TEXT_MUTED, 0, 0, "DISK");
+  diskScaleLabel = makeRightLabel(diskCard, LV_THEME_SHADCN_TEXT_MUTED, 0, "no data 5m");
+  diskValueLabel = makeLabel(diskCard, LV_THEME_SHADCN_TEXT_H4, 0, 9, "R -");
+  diskWLabel = makeLabel(diskCard, LV_THEME_SHADCN_TEXT_SMALL, 0, 24, "W -");
+  diskOpsLabel = makeRightLabel(diskCard, LV_THEME_SHADCN_TEXT_SMALL, 24, "-/- op/s");
+  diskChart = makeSpark(diskCard, 0, 37, CARD_CONTENT_W, 18, CHART_DISK);
+  diskFreeBar = makeBar(diskCard, 0, 57, CARD_CONTENT_W, 6);
+  diskFreeLabel = makeLabel(diskCard, LV_THEME_SHADCN_TEXT_SMALL, 0, 62, "free -");
+
+  // ---- NET card (bottom-right)
+  netCard = makeCard(scr, CARD_X2, CARD_BOT_Y, CARD_W, CARD_BOT_H);
+  makeLabel(netCard, LV_THEME_SHADCN_TEXT_MUTED, 0, 0, "NET");
+  netScaleLabel = makeRightLabel(netCard, LV_THEME_SHADCN_TEXT_MUTED, 0, "no data 5m");
+  netValueLabel = makeLabel(netCard, LV_THEME_SHADCN_TEXT_H4, 0, 9, "RX -");
+  netTxLabel = makeLabel(netCard, LV_THEME_SHADCN_TEXT_SMALL, 0, 24, "TX -");
+  netIfLabel = makeRightLabel(netCard, LV_THEME_SHADCN_TEXT_SMALL, 24, "-");
+  netChart = makeSpark(netCard, 0, 37, CARD_CONTENT_W, 18, CHART_NET);
+  netPktsLabel = makeLabel(netCard, LV_THEME_SHADCN_TEXT_SMALL, 0, 62, "pkts/s -/-");
+
+  // Offline overlay: covers the whole 2x2 card area, opaque CARD surface.
   offlinePanel = lv_obj_create(scr);
   lv_theme_shadcn_set_surface(offlinePanel, LV_THEME_SHADCN_SURFACE_CARD);
-  lv_obj_set_pos(offlinePanel, 8, 38);
-  lv_obj_set_size(offlinePanel, 304, 194);
+  lv_obj_set_pos(offlinePanel, CARD_X1, CARD_TOP_Y);
+  lv_obj_set_size(offlinePanel, CARD_X2 + CARD_W - CARD_X1, CARD_BOT_Y + CARD_BOT_H - CARD_TOP_Y);
+  lv_obj_set_style_pad_all(offlinePanel, 0, 0);
   lv_obj_remove_flag(offlinePanel, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_remove_flag(offlinePanel, LV_OBJ_FLAG_CLICKABLE);
-  makeLabel(offlinePanel, LV_THEME_SHADCN_TEXT_H1, 14, 14, "Offline");
-  offlineDetail = makeLabel(offlinePanel, LV_THEME_SHADCN_TEXT_DEFAULT, 14, 56,
+  makeLabel(offlinePanel, LV_THEME_SHADCN_TEXT_H1, 14, 18, "Offline");
+  offlineDetail = makeLabel(offlinePanel, LV_THEME_SHADCN_TEXT_DEFAULT, 14, 62,
                             "No samples yet. Waiting for the host.");
   lv_label_set_long_mode(offlineDetail, LV_LABEL_LONG_MODE_WRAP);
-  lv_obj_set_width(offlineDetail, 276);
-  offlineSeq = makeLabel(offlinePanel, LV_THEME_SHADCN_TEXT_MUTED, 14, 96, "");
+  lv_obj_set_width(offlineDetail, 284);
+  offlineSeq = makeLabel(offlinePanel, LV_THEME_SHADCN_TEXT_MUTED, 14, 104, "");
   lv_obj_add_flag(offlineSeq, LV_OBJ_FLAG_HIDDEN);
-  // The CARD surface is opaque and the overlay is visible while offline.
 }
 
 // ---------------------------------------------------------------- metrics UI
-// Formats a byte rate in SI units (1000-based): "0 B/s", "999 B/s",
-// "1.2 KB/s", "3.4 MB/s", "5.6 GB/s".
+// Formats a byte rate in SI units (1000-based), rounding half-up and carrying
+// into the next unit at 1000: "0 B/s", "999 B/s", "1.2 KB/s", "3.4 MB/s",
+// "1.0 GB/s", "1.0 TB/s". 999960 B/s -> "1.0 MB/s".
 static void formatRate(char *out, size_t n, uint64_t bps) {
-  if (bps < 1000) {
+  if (bps < 1000ULL) {
     snprintf(out, n, "%llu B/s", (unsigned long long)bps);
     return;
   }
-  uint64_t div;
-  const char *unit;
-  if (bps < 1000000ULL) {
-    div = 1000ULL;
-    unit = "KB/s";
-  } else if (bps < 1000000000ULL) {
-    div = 1000000ULL;
-    unit = "MB/s";
-  } else {
-    div = 1000000000ULL;
-    unit = "GB/s";
+  static const char *const units[4] = {"KB/s", "MB/s", "GB/s", "TB/s"};
+  uint64_t div = 1000ULL;
+  int u = 0;
+  while (u < 3 && bps >= div * 1000ULL) {
+    div *= 1000ULL;
+    u++;
   }
-  uint64_t x10 = bps * 10ULL / div;
-  snprintf(out, n, "%llu.%llu %s", (unsigned long long)(x10 / 10ULL),
-           (unsigned long long)(x10 % 10ULL), unit);
+  uint64_t q = bps / div;
+  uint64_t rem = bps % div;
+  uint64_t tenths = q * 10ULL + (rem * 10ULL + div / 2ULL) / div;
+  if (tenths >= 10000ULL && u < 3) {
+    tenths /= 1000ULL;
+    u++;
+  }
+  snprintf(out, n, "%llu.%llu %s", (unsigned long long)(tenths / 10ULL),
+           (unsigned long long)(tenths % 10ULL), units[u]);
 }
 
-static void updateLatestLabels(const cmm::MetricsSample &s) {
-  const uint32_t f = s.flags;
-  char a[32], b[32], buf[96];
+// Compact SI byte count for legends, rounded half-up with carry to the next
+// unit: "0B", "512B", "1.2K", "12K", "123K", "1.2G", "9.0P". Values below 10
+// in the chosen unit get one decimal, 10 and above are integers.
+static void formatCompactBytes(char *out, size_t n, uint64_t v) {
+  if (v < 1000ULL) {
+    snprintf(out, n, "%lluB", (unsigned long long)v);
+    return;
+  }
+  static const char units[5] = {'K', 'M', 'G', 'T', 'P'};
+  uint64_t div = 1000ULL;
+  int u = 0;
+  while (u < 4 && v >= div * 1000ULL) {
+    div *= 1000ULL;
+    u++;
+  }
+  for (int guard = 0; guard < 5; guard++) {
+    uint64_t q = v / div;
+    uint64_t rem = v % div;
+    if (q < 10ULL) {
+      uint64_t tenths = q * 10ULL + (rem * 10ULL + div / 2ULL) / div;
+      if (tenths < 100ULL) {
+        snprintf(out, n, "%llu.%llu%c", (unsigned long long)(tenths / 10ULL),
+                 (unsigned long long)(tenths % 10ULL), units[u]);
+        return;
+      }
+    }
+    uint64_t whole = q + (rem + div / 2ULL) / div;
+    if (whole >= 1000ULL && u < 4) {
+      div *= 1000ULL;
+      u++;
+      continue;
+    }
+    snprintf(out, n, "%llu%c", (unsigned long long)whole, units[u]);
+    return;
+  }
+  snprintf(out, n, "%lluB", (unsigned long long)v);
+}
 
-  // CPU: "10.3%" and optional " | N cores".
+// Compact per-second count, rounded half-up with carry: "999", "1.2k", "12k",
+// "123k", "1.2M", "1.2G".
+static void formatCompactCount(char *out, size_t n, uint32_t v) {
+  if (v < 1000u) {
+    snprintf(out, n, "%u", (unsigned)v);
+    return;
+  }
+  static const char units[3] = {'k', 'M', 'G'};
+  uint64_t value = (uint64_t)v;
+  uint64_t div = 1000ULL;
+  int u = 0;
+  while (u < 2 && value >= div * 1000ULL) {
+    div *= 1000ULL;
+    u++;
+  }
+  for (int guard = 0; guard < 4; guard++) {
+    uint64_t q = value / div;
+    uint64_t rem = value % div;
+    if (q < 10ULL) {
+      uint64_t tenths = q * 10ULL + (rem * 10ULL + div / 2ULL) / div;
+      if (tenths < 100ULL) {
+        snprintf(out, n, "%llu.%llu%c", (unsigned long long)(tenths / 10ULL),
+                 (unsigned long long)(tenths % 10ULL), units[u]);
+        return;
+      }
+    }
+    uint64_t whole = q + (rem + div / 2ULL) / div;
+    if (whole >= 1000ULL && u < 2) {
+      div *= 1000ULL;
+      u++;
+      continue;
+    }
+    snprintf(out, n, "%llu%c", (unsigned long long)whole, units[u]);
+    return;
+  }
+  snprintf(out, n, "%llu", (unsigned long long)value);
+}
+
+static void formatRateOrDash(char *out, size_t n, bool avail, uint64_t v) {
+  if (avail) {
+    formatRate(out, n, v);
+  } else {
+    snprintf(out, n, "-");
+  }
+}
+
+static void formatCompactOrDash(char *out, size_t n, bool avail, uint64_t v) {
+  if (avail) {
+    formatCompactBytes(out, n, v);
+  } else {
+    snprintf(out, n, "-");
+  }
+}
+
+static void formatCountOrDash(char *out, size_t n, bool avail, uint32_t v) {
+  if (avail) {
+    formatCompactCount(out, n, v);
+  } else {
+    snprintf(out, n, "-");
+  }
+}
+
+// Condenses a small-font left/right label pair (or a right label next to a
+// card title) by a pixel or two only when the full text would not fit.
+static int32_t smallTextWidth(const char *text, int32_t letterSpace) {
+  lv_point_t sz;
+  lv_text_get_size(&sz, text, &lv_font_montserrat_12, letterSpace, 0, LV_COORD_MAX,
+                   LV_TEXT_FLAG_NONE);
+  return sz.x;
+}
+
+static void fitSmallPair(lv_obj_t *left, const char *lt, lv_obj_t *right, const char *rt) {
+  int32_t ls = 0;
+  while (ls > -3 && smallTextWidth(lt, ls) + smallTextWidth(rt, ls) + 2 > CARD_CONTENT_W) ls--;
+  lv_obj_set_style_text_letter_space(left, ls, 0);
+  lv_obj_set_style_text_letter_space(right, ls, 0);
+}
+
+static void fitRightOfTitle(lv_obj_t *right, const char *rt, const char *title) {
+  int32_t ls = 0;
+  int32_t tw = smallTextWidth(title, 0);
+  while (ls > -3 && tw + smallTextWidth(rt, ls) + 2 > CARD_CONTENT_W) ls--;
+  lv_obj_set_style_text_letter_space(right, ls, 0);
+}
+
+// Smallest value of {1,2,5} x 10^n that is >= mx, minimum 1000.
+static uint64_t niceCeiling(uint64_t mx) {
+  if (mx <= 1000ULL) return 1000ULL;
+  uint64_t p = 1ULL;
+  while (p <= mx / 10ULL) p *= 10ULL;
+  uint64_t c1 = p;
+  uint64_t c2 = p * 2ULL;
+  uint64_t c5 = p * 5ULL;
+  uint64_t c10 = p * 10ULL;
+  if (c1 >= mx) return c1;
+  if (c2 >= mx) return c2;
+  if (c5 >= mx) return c5;
+  return c10;
+}
+
+static bool allocHist(void) {
+  bool ok = true;
+  for (int i = 0; i < HIST_COUNT; i++) {
+    hist[i] = (int32_t *)malloc(cmm::kHistorySlots * sizeof(int32_t));
+    if (!hist[i]) {
+      ok = false;
+    } else {
+      for (uint16_t j = 0; j < cmm::kHistorySlots; j++) hist[i][j] = LV_CHART_POINT_NONE;
+    }
+  }
+  if (!ok) {
+    for (int i = 0; i < HIST_COUNT; i++) {
+      if (hist[i]) {
+        free(hist[i]);
+        hist[i] = NULL;
+      }
+    }
+  }
+  return ok;
+}
+
+static void updateCpuCard(const cmm::MetricsSample &s) {
+  const uint32_t f = s.flags;
+  char buf[32];
   if (f & cmm::kCpuTotal) {
     snprintf(buf, sizeof buf, "%u.%u%%", (unsigned)(s.cpu_total_x10 / 10),
              (unsigned)(s.cpu_total_x10 % 10));
   } else {
     snprintf(buf, sizeof buf, "-");
   }
-  if ((f & cmm::kCpuCores) && s.core_count > 0) {
-    size_t len = strlen(buf);
-    snprintf(buf + len, sizeof buf - len, " | %u cores", (unsigned)s.core_count);
-  }
-  lv_label_set_text(cpuValue, buf);
+  lv_label_set_text(cpuValueLabel, buf);
 
-  // MEM: "40%" and optional " | level L".
+  if ((f & cmm::kCpuCores) && s.core_count > 0) {
+    snprintf(buf, sizeof buf, "%u cores", (unsigned)s.core_count);
+    lv_label_set_text(cpuCoresLabel, buf);
+    lv_obj_remove_flag(cpuCoresLabel, LV_OBJ_FLAG_HIDDEN);
+  } else {
+    lv_obj_add_flag(cpuCoresLabel, LV_OBJ_FLAG_HIDDEN);
+  }
+
+  // Per-core strip: 1 row for <=16 cores, 2 rows for 17..32; unavailable
+  // cells are omitted, and a measured 0 shows only the track.
+  bool avail = ((f & cmm::kCpuCores) != 0) && s.core_count > 0;
+  int rows = (avail && s.core_count > 16) ? 2 : 1;
+  int cellH = (rows == 1) ? 16 : 7;
+  for (int i = 0; i < cmm::kMaxCores; i++) {
+    lv_obj_t *bar = coreBars[i];
+    if (!bar) continue;
+    if (!avail || i >= s.core_count || s.cores[i] == cmm::kCoreUnavailable) {
+      lv_obj_add_flag(bar, LV_OBJ_FLAG_HIDDEN);
+      continue;
+    }
+    int col = i % 16;
+    int row = i / 16;
+    lv_obj_set_pos(bar, col * 9, 68 + row * (cellH + 2));
+    lv_obj_set_height(bar, cellH);
+    lv_bar_set_value(bar, (int32_t)s.cores[i], LV_ANIM_OFF);
+    lv_obj_remove_flag(bar, LV_OBJ_FLAG_HIDDEN);
+  }
+}
+
+static void updateMemCard(const cmm::MetricsSample &s) {
+  const uint32_t f = s.flags;
+  char buf[72], a[24], b[24];
+
   if (f & cmm::kMemPct) {
     snprintf(buf, sizeof buf, "%u%%", (unsigned)s.mem_pct);
   } else {
     snprintf(buf, sizeof buf, "-");
   }
+  lv_label_set_text(memValueLabel, buf);
+
+  int level = -1;
   if (f & cmm::kMemLevel) {
-    size_t len = strlen(buf);
-    snprintf(buf + len, sizeof buf - len, " | level %u", (unsigned)s.mem_level);
+    if (s.mem_level == 0) {
+      snprintf(buf, sizeof buf, "normal");
+      level = 0;
+    } else if (s.mem_level == 1) {
+      snprintf(buf, sizeof buf, "warning");
+      level = 1;
+    } else if (s.mem_level == 2) {
+      snprintf(buf, sizeof buf, "critical");
+      level = 2;
+    } else {
+      snprintf(buf, sizeof buf, "-");
+    }
+  } else {
+    snprintf(buf, sizeof buf, "-");
   }
-  lv_label_set_text(memValue, buf);
+  lv_label_set_text(memLevelLabel, buf);
+  uiMemLevel = level;
+  setLevelLabelColor(level);
 
-  // DISK: "R 1.2 MB/s | W 2.3 MB/s", each side "-" when unavailable.
-  if (f & cmm::kDiskR) {
-    formatRate(a, sizeof a, s.disk_r);
-  } else {
-    snprintf(a, sizeof a, "-");
-  }
-  if (f & cmm::kDiskW) {
-    formatRate(b, sizeof b, s.disk_w);
-  } else {
-    snprintf(b, sizeof b, "-");
-  }
-  snprintf(buf, sizeof buf, "R %s | W %s", a, b);
-  lv_label_set_text(diskValue, buf);
+  bool appOk = (f & cmm::kMemApp) != 0;
+  bool wiredOk = (f & cmm::kMemWired) != 0;
+  bool compOk = (f & cmm::kMemCompressed) != 0;
+  bool usedOk = (f & cmm::kMemSwapUsed) != 0;
+  bool totOk = (f & cmm::kMemSwapTotal) != 0;
 
-  // NET: "RX 123 KB/s | TX 235 KB/s"; the interface name gets its own
-  // muted line below the row.
-  if (f & cmm::kNetRx) {
-    formatRate(a, sizeof a, s.net_rx);
+  formatCompactOrDash(a, sizeof a, appOk, s.mem_app);
+  formatCompactOrDash(b, sizeof b, wiredOk, s.mem_wired);
+  snprintf(buf, sizeof buf, "app %s wired %s", a, b);
+  lv_label_set_text(memLegendApp, buf);
+
+  formatCompactOrDash(a, sizeof a, compOk, s.mem_compressed);
+  snprintf(buf, sizeof buf, "comp %s", a);
+  lv_label_set_text(memLegendComp, buf);
+
+  if (!totOk || !usedOk) {
+    snprintf(buf, sizeof buf, "swap -");
+  } else if (s.mem_swap_total == 0) {
+    formatCompactBytes(a, sizeof a, s.mem_swap_used);
+    snprintf(buf, sizeof buf, "swap %s", a);
   } else {
-    snprintf(a, sizeof a, "-");
+    formatCompactBytes(a, sizeof a, s.mem_swap_used);
+    formatCompactBytes(b, sizeof b, s.mem_swap_total);
+    snprintf(buf, sizeof buf, "swap %s/%s", a, b);
   }
-  if (f & cmm::kNetTx) {
-    formatRate(b, sizeof b, s.net_tx);
-  } else {
-    snprintf(b, sizeof b, "-");
+  lv_label_set_text(memLegendSwap, buf);
+
+  // Stacked bar: available fields only, normalized by their sum; a missing
+  // field or all-zero sum leaves the bar empty.
+  uint64_t vals[3] = {s.mem_app, s.mem_wired, s.mem_compressed};
+  bool av[3] = {appOk, wiredOk, compOk};
+  uint64_t sum = 0;
+  for (int i = 0; i < 3; i++) {
+    if (av[i]) sum += vals[i];
   }
-  snprintf(buf, sizeof buf, "RX %s | TX %s", a, b);
-  lv_label_set_text(netValue, buf);
-  if (f & cmm::kNetIf) {
-    snprintf(buf, sizeof buf, "interface %s", s.net_if);
-    lv_label_set_text(netIfLabel, buf);
-    lv_obj_remove_flag(netIfLabel, LV_OBJ_FLAG_HIDDEN);
-  } else {
-    lv_obj_add_flag(netIfLabel, LV_OBJ_FLAG_HIDDEN);
+  uint64_t acc = 0;
+  int prevX = 0;
+  for (int i = 0; i < 3; i++) {
+    int endX = prevX;
+    if (av[i] && sum > 0) {
+      acc += vals[i];
+      endX = (int)((acc * (uint64_t)CARD_CONTENT_W) / sum);
+    }
+    int w = endX - prevX;
+    if (w > 0) {
+      lv_obj_set_pos(memSeg[i], prevX, 0);
+      lv_obj_set_width(memSeg[i], w);
+      lv_obj_remove_flag(memSeg[i], LV_OBJ_FLAG_HIDDEN);
+      prevX = endX;
+    } else {
+      lv_obj_add_flag(memSeg[i], LV_OBJ_FLAG_HIDDEN);
+    }
   }
 }
 
+static void updateDiskCard(const cmm::MetricsSample &s) {
+  const uint32_t f = s.flags;
+  char buf[72], a[24], b[24];
+
+  bool rOk = (f & cmm::kDiskR) != 0;
+  bool wOk = (f & cmm::kDiskW) != 0;
+  formatRateOrDash(a, sizeof a, rOk, s.disk_r);
+  snprintf(buf, sizeof buf, "R %s", a);
+  lv_label_set_text(diskValueLabel, buf);
+  char wbuf[32], obuf[32];
+  formatRateOrDash(b, sizeof b, wOk, s.disk_w);
+  snprintf(wbuf, sizeof wbuf, "W %s", b);
+  lv_label_set_text(diskWLabel, wbuf);
+
+  bool roOk = (f & cmm::kDiskRops) != 0;
+  bool woOk = (f & cmm::kDiskWops) != 0;
+  formatCountOrDash(a, sizeof a, roOk, s.disk_rops);
+  formatCountOrDash(b, sizeof b, woOk, s.disk_wops);
+  snprintf(obuf, sizeof obuf, "%s/%s op/s", a, b);
+  lv_label_set_text(diskOpsLabel, obuf);
+  fitSmallPair(diskWLabel, wbuf, diskOpsLabel, obuf);
+
+  bool freeOk = (f & cmm::kDiskFree) != 0;
+  bool totOk = (f & cmm::kDiskTotal) != 0;
+  uint32_t pct = 0;
+  if (freeOk && totOk && s.disk_total > 0) {
+    if (s.disk_free >= s.disk_total) {
+      pct = 100;
+    } else {
+      pct = (uint32_t)((s.disk_free * 100ULL) / s.disk_total);
+    }
+    if (pct > 100) pct = 100;
+  }
+  lv_bar_set_value(diskFreeBar, (int32_t)pct, LV_ANIM_OFF);
+
+  if (totOk && s.disk_total > 0) {
+    formatCompactOrDash(a, sizeof a, freeOk, s.disk_free);
+    formatCompactBytes(b, sizeof b, s.disk_total);
+    snprintf(buf, sizeof buf, "free %s of %s", a, b);
+  } else if (freeOk) {
+    formatCompactBytes(a, sizeof a, s.disk_free);
+    snprintf(buf, sizeof buf, "free %s", a);
+  } else {
+    snprintf(buf, sizeof buf, "free -");
+  }
+  lv_label_set_text(diskFreeLabel, buf);
+}
+
+static void updateNetCard(const cmm::MetricsSample &s) {
+  const uint32_t f = s.flags;
+  char buf[72], a[24], b[24];
+
+  bool rxOk = (f & cmm::kNetRx) != 0;
+  bool txOk = (f & cmm::kNetTx) != 0;
+  formatRateOrDash(a, sizeof a, rxOk, s.net_rx);
+  snprintf(buf, sizeof buf, "RX %s", a);
+  lv_label_set_text(netValueLabel, buf);
+  char txbuf[32], ifbuf[16];
+  formatRateOrDash(b, sizeof b, txOk, s.net_tx);
+  snprintf(txbuf, sizeof txbuf, "TX %s", b);
+  lv_label_set_text(netTxLabel, txbuf);
+
+  // Interface name: at most 10 characters, longer names keep 8 and add "..".
+  if (((f & cmm::kNetIf) != 0) && s.net_if[0] != '\0') {
+    if (strlen(s.net_if) <= 10) {
+      snprintf(ifbuf, sizeof ifbuf, "%s", s.net_if);
+    } else {
+      snprintf(ifbuf, sizeof ifbuf, "%.8s..", s.net_if);
+    }
+  } else {
+    snprintf(ifbuf, sizeof ifbuf, "-");
+  }
+  lv_label_set_text(netIfLabel, ifbuf);
+  fitSmallPair(netTxLabel, txbuf, netIfLabel, ifbuf);
+
+  bool rpkOk = (f & cmm::kNetRpk) != 0;
+  bool tpkOk = (f & cmm::kNetTpk) != 0;
+  formatCountOrDash(a, sizeof a, rpkOk, s.net_rpk);
+  formatCountOrDash(b, sizeof b, tpkOk, s.net_tpk);
+  snprintf(buf, sizeof buf, "pkts/s %s/%s", a, b);
+  lv_label_set_text(netPktsLabel, buf);
+}
+
+static void updateOverviewLabels(const cmm::MetricsSample &s) {
+  updateCpuCard(s);
+  updateMemCard(s);
+  updateDiskCard(s);
+  updateNetCard(s);
+}
+
+// Refills all 6 external 300-point arrays from the last 5 minutes of the
+// history ring (index 0 oldest, 299 newest), computes the adaptive DISK/NET
+// ceilings, updates scale labels and ranges, and refreshes every chart.
+static void fillHistoryCharts(uint32_t now) {
+  for (int i = 0; i < (int)cmm::kHistorySlots; i++) {
+    const cmm::MetricsSample *p = store.slot_at_offset(now, (uint16_t)((int)cmm::kHistorySlots - 1 - i));
+    if (hist[HIST_CPU]) {
+      hist[HIST_CPU][i] =
+          (p && (p->flags & cmm::kCpuTotal)) ? (int32_t)p->cpu_total_x10 : LV_CHART_POINT_NONE;
+    }
+    if (hist[HIST_MEM]) {
+      hist[HIST_MEM][i] =
+          (p && (p->flags & cmm::kMemPct)) ? (int32_t)p->mem_pct : LV_CHART_POINT_NONE;
+    }
+  }
+
+  uint64_t diskMax = 0, netMax = 0;
+  bool anyDisk = false, anyNet = false;
+  for (int i = 0; i < (int)cmm::kHistorySlots; i++) {
+    const cmm::MetricsSample *p = store.slot_at_offset(now, (uint16_t)((int)cmm::kHistorySlots - 1 - i));
+    if (!p) continue;
+    if (p->flags & cmm::kDiskR) {
+      anyDisk = true;
+      if (p->disk_r > diskMax) diskMax = p->disk_r;
+    }
+    if (p->flags & cmm::kDiskW) {
+      anyDisk = true;
+      if (p->disk_w > diskMax) diskMax = p->disk_w;
+    }
+    if (p->flags & cmm::kNetRx) {
+      anyNet = true;
+      if (p->net_rx > netMax) netMax = p->net_rx;
+    }
+    if (p->flags & cmm::kNetTx) {
+      anyNet = true;
+      if (p->net_tx > netMax) netMax = p->net_tx;
+    }
+  }
+
+  uint64_t diskCeil = anyDisk ? niceCeiling(diskMax) : 1000ULL;
+  uint64_t netCeil = anyNet ? niceCeiling(netMax) : 1000ULL;
+  uint32_t diskFactor = (diskCeil > 1000000000ULL) ? 1000u : 1u;
+  uint32_t netFactor = (netCeil > 1000000000ULL) ? 1000u : 1u;
+
+  for (int i = 0; i < (int)cmm::kHistorySlots; i++) {
+    const cmm::MetricsSample *p = store.slot_at_offset(now, (uint16_t)((int)cmm::kHistorySlots - 1 - i));
+    if (hist[HIST_DISK_R]) {
+      hist[HIST_DISK_R][i] = (p && (p->flags & cmm::kDiskR))
+                                 ? (int32_t)(p->disk_r / diskFactor)
+                                 : LV_CHART_POINT_NONE;
+    }
+    if (hist[HIST_DISK_W]) {
+      hist[HIST_DISK_W][i] = (p && (p->flags & cmm::kDiskW))
+                                 ? (int32_t)(p->disk_w / diskFactor)
+                                 : LV_CHART_POINT_NONE;
+    }
+    if (hist[HIST_NET_RX]) {
+      hist[HIST_NET_RX][i] = (p && (p->flags & cmm::kNetRx))
+                                 ? (int32_t)(p->net_rx / netFactor)
+                                 : LV_CHART_POINT_NONE;
+    }
+    if (hist[HIST_NET_TX]) {
+      hist[HIST_NET_TX][i] = (p && (p->flags & cmm::kNetTx))
+                                 ? (int32_t)(p->net_tx / netFactor)
+                                 : LV_CHART_POINT_NONE;
+    }
+  }
+
+  chartYMax[CHART_DISK] = (int32_t)(diskCeil / diskFactor);
+  chartYMax[CHART_NET] = (int32_t)(netCeil / netFactor);
+
+  char rate[24], buf[48];
+  if (anyDisk) {
+    formatRate(rate, sizeof rate, diskCeil);
+    snprintf(buf, sizeof buf, "max %s 5m", rate);
+  } else {
+    snprintf(buf, sizeof buf, "no data 5m");
+  }
+  lv_label_set_text(diskScaleLabel, buf);
+  fitRightOfTitle(diskScaleLabel, buf, "DISK");
+  if (anyNet) {
+    formatRate(rate, sizeof rate, netCeil);
+    snprintf(buf, sizeof buf, "max %s 5m", rate);
+  } else {
+    snprintf(buf, sizeof buf, "no data 5m");
+  }
+  lv_label_set_text(netScaleLabel, buf);
+  fitRightOfTitle(netScaleLabel, buf, "NET");
+
+  if (cpuChart) lv_obj_invalidate(cpuChart);
+  if (memChart) lv_obj_invalidate(memChart);
+  if (diskChart) lv_obj_invalidate(diskChart);
+  if (netChart) lv_obj_invalidate(netChart);
+}
+
 // Refreshes the metrics screen at most every 250 ms: computes the receiver
-// state (0 waiting, 1 online, 2 offline) and updates labels only when
-// something they show changed.
+// state (0 waiting, 1 online, 2 offline) and updates labels and charts only
+// when a sample, state, theme or displayed age second changes.
 static void refreshMetricsUi(uint32_t now) {
   if ((uint32_t)(now - lastUiRefresh) < UI_REFRESH_MS) return;
   lastUiRefresh = now;
@@ -459,7 +1187,11 @@ static void refreshMetricsUi(uint32_t now) {
     return;
   }
 
-  if (state != uiState) {
+  bool stateChanged = (state != uiState);
+  bool acceptedChanged = (accepted != uiAccepted);
+  bool themeChanged = pendingTheme || uiDirty;
+
+  if (stateChanged) {
     if (state == 1) {
       Serial.println("metrics: online");
     } else if (state == 2) {
@@ -476,14 +1208,23 @@ static void refreshMetricsUi(uint32_t now) {
 
   lv_label_set_text(statusLabel, state == 1 ? "Online" : (state == 2 ? "Offline" : "No data"));
   if (state == 1) {
-    lv_obj_remove_flag(latestCard, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(cpuCard, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(memCard, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(diskCard, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(netCard, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(offlinePanel, LV_OBJ_FLAG_HIDDEN);
   } else {
-    lv_obj_add_flag(latestCard, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(cpuCard, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(memCard, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(diskCard, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(netCard, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(offlinePanel, LV_OBJ_FLAG_HIDDEN);
   }
 
-  updateLatestLabels(s);
+  updateOverviewLabels(s);
+  if (state == 1 && (stateChanged || acceptedChanged || themeChanged)) {
+    fillHistoryCharts(now);
+  }
 
   if (state == 0) {
     lv_label_set_text(offlineDetail, "No samples yet. Waiting for the host.");
@@ -1119,6 +1860,10 @@ void setup() {
   }
 
   loadTheme();
+  lv_theme_shadcn_palette_make(&palDark, LV_THEME_SHADCN_BASE_ZINC,
+                               LV_THEME_SHADCN_ACCENT_BLUE, true);
+  lv_theme_shadcn_palette_make(&palLight, LV_THEME_SHADCN_BASE_ZINC,
+                               LV_THEME_SHADCN_ACCENT_BLUE, false);
 
   lv_init();
   lv_tick_set_cb(tickCb);
@@ -1138,9 +1883,8 @@ void setup() {
       .h3 = &lv_font_montserrat_16,
       .medium = &lv_font_montserrat_14,
   };
-  lv_theme_t *th = lv_theme_shadcn_init(
-      disp, themeLight ? lv_theme_shadcn_palette_zinc_light() : lv_theme_shadcn_palette_zinc_dark(),
-      &fonts, LV_THEME_SHADCN_FLAG_COMPACT);
+  lv_theme_t *th =
+      lv_theme_shadcn_init(disp, activePalette(), &fonts, LV_THEME_SHADCN_FLAG_COMPACT);
   if (th == NULL) Serial.println("theme init failed");
 
   lv_indev_t *indev = lv_indev_create();
@@ -1148,6 +1892,7 @@ void setup() {
   lv_indev_set_read_cb(indev, touchReadCb);
 
   if (!store.begin()) Serial.println("history: allocation failed");
+  if (!allocHist()) Serial.println("history: chart allocation failed");
 
   buildUI();
   lv_timer_handler();
