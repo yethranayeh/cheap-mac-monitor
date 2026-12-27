@@ -134,19 +134,27 @@ Receiver state details:
 
 ## Screen
 
-- Header (320x32): title "macOS metrics", a small muted status label and a
-  theme button ("Light" in dark mode, "Dark" in light mode). The status label
-  reads "Online" while samples keep arriving, "No data" before the first
-  accepted sample, and "HELD • <age>" while the screen is frozen. The theme
-  button and `/api/settings` use the same saved `theme` key and log
-  `theme light` or `theme dark`.
+- Header (320x20, background surface): 14 px title "macOS metrics" at x=8
+  (label y=1, which puts the glyph top at the prototype's 4 px line), a small
+  muted status label right-aligned with its right edge at x=286, and a 20x20
+  theme button at (296, 0). The status label reads "Online" while samples keep
+  arriving, "No data" before the first accepted sample, and "HELD • <age>"
+  while the screen is frozen. Both status states share the same right edge
+  (LVGL `LV_ALIGN_TOP_RIGHT` with offset -34): the plain muted label sits at
+  y=2 (label box, glyph top 5), and the held pill at y=1. The theme button is
+  the blue shadcn DEFAULT button, icon-only with no text label: a 10x10 circle
+  icon drawn with a 2 px `primary_fg` ring and left half filled in
+  `primary_fg` on the button's `primary` background (right half left
+  `primary`), centered in the button. The button stays clickable, uses the same saved `theme` key as
+  `/api/settings` and logs `theme light` or `theme dark`.
 - Held chip: while held, the existing status label is restyled as a solid
-  amber pill (no separate object): x=142, y=7, height 18, 8 px horizontal
-  padding, circle radius, amber background with amber-on text (`#fbbf24`
-  background / `#09090b` text in dark, `#b45309` / `#ffffff` in light). The
-  age in the text ticks every second: `Ns` below 100 s, `Nm` below 6000 s,
-  else `Nh` (for example "HELD • 3s", "HELD • 1m"). Once online again the
-  label returns to the plain muted label at (142, 9) showing "Online".
+  amber pill (no separate object): right edge x=286, y=1, height 18, 8 px
+  horizontal padding (2 px top pad), circle radius, amber background with
+  amber-on text (`#fbbf24` background / `#09090b` text in dark, `#b45309` /
+  `#ffffff` in light). The age in the text ticks every second: `Ns` below
+  100 s, `Nm` below 6000 s, else `Nh` (for example "HELD • 3s", "HELD • 1m").
+  Once online again all local styles are removed and the label returns to the
+  plain muted label right-aligned at (right edge 286, y=2) showing "Online".
 - Palette: zinc base with blue accent, dark (default) and light palettes built
   with `lv_theme_shadcn_palette_make` (base zinc, accent blue). Switching the
   theme updates the theme, chart series colors, bar fills, stacked segments
@@ -161,48 +169,51 @@ Receiver state details:
 
 ### Layout
 
-- Online: four shadcn CARD cards in a 2x2 grid, non-scrollable and
-  non-clickable, pad_all 4 (content box 144 px wide; 100 px tall on top, 80 px
-  tall on bottom):
-  - CPU: x=4, y=35, w=154, h=110 (top-left)
-  - MEM: x=162, y=35, w=154, h=110 (top-right)
-  - DISK: x=4, y=148, w=154, h=90 (bottom-left)
-  - NET: x=162, y=148, w=154, h=90 (bottom-right)
+The Glance layout: 20 px header, four shadcn CARD cards in a 2x2 grid, 154 px
+wide, non-scrollable and non-clickable, pad_all 4 (content box 144 px wide; 98
+px tall on top, 90 px tall on bottom). Prototype coordinates below are inside
+that content box (card top-left + 5 px border/pad):
+- CPU: x=4, y=24, w=154, h=108 (top-left)
+- MEM: x=162, y=24, w=154, h=108 (top-right)
+- DISK: x=4, y=136, w=154, h=100 (bottom-left)
+- NET: x=162, y=136, w=154, h=100 (bottom-right)
 - Waiting (no accepted sample yet): the four cards are hidden so zero values
   are never shown, and an opaque CARD overlay covers the whole card area
-  (x=4, y=35, w=312, h=203). It shows the H1 heading "Offline", the detail "No
-  samples yet. Waiting for the host.", and "last sample seq N" only when a
-  last sample carries a sequence number. The same overlay and text stay as
-  before until the first accepted POST.
+  (x=4, y=24, w=312, h=212). It shows the H1 heading "Offline" at (14, 18),
+  the detail "No samples yet. Waiting for the host." at (14, 62) wrapped to
+  284 px, and "last sample seq N" at (14, 104) only when a last sample carries
+  a sequence number. The same overlay and text stay as before until the first
+  accepted POST.
 - Held/frozen (a sample exists and no accepted POST for 3 s): the four cards
   stay visible showing the last sample and its history charts, and the
   waiting overlay is hidden. A non-layout overlay frame is shown above the
-  cards: x=2, y=33, w=316, h=206, 2 px amber border (`#fbbf24` dark,
+  cards: x=2, y=22, w=316, h=216, 2 px amber border (`#fbbf24` dark,
   `#b45309` light), radius 12, transparent background, non-clickable, created
   last on the screen. It wraps the 2x2 card area without changing any card
-  geometry, padding or content position (no layout shift). Entering held from
-  online plays a one-shot ~320 ms flash (opacity 0 -> cover, transform scale
-  1.012 -> 1.0, cubic-bezier 0.23/1/0.32/1); age ticks and theme switches do
-  not replay it. While held, inside the cards only: sparkline chart series and
-  MEM stacked segments use the quiet zinc series, bar fills (per-core cells,
-  disk free-space bar) use the quiet primary, and the CPU/MEM H2 hero values
-  use value-dim. DISK/NET 16 px headlines, small labels, legends and the MEM
-  level label (destructive for warning/critical) keep their live colours;
-  surfaces, header, theme button and labels keep live colours too. The next
-  accepted POST restores the exact live look: frame hidden, chip styling
-  removed, "Online", and normal series, bar and hero colours. A theme switch
-  while held re-applies the held colours for the new theme without replaying
-  the flash. The receiver itself is unchanged (`online=false` at 3000 ms) and
-  waiting -> online works as before.
+  geometry, padding or content position (no layout shift), and starts below
+  the 20 px header so it never covers the title, status chip or theme button.
+  Entering held from online plays a one-shot ~320 ms flash (opacity 0 ->
+  cover, transform scale 1.012 -> 1.0, cubic-bezier 0.23/1/0.32/1); age ticks
+  and theme switches do not replay it. While held, inside the cards only:
+  sparkline chart series and MEM stacked segments use the quiet zinc series,
+  bar fills (per-core cells, disk free-space bar) use the quiet primary, and
+  the CPU/MEM 24 px hero values use value-dim. DISK/NET 16 px headlines, small
+  labels and the MEM level label (destructive for warning/critical) keep their
+  live colours; surfaces, header, theme button and labels keep live colours
+  too. The next accepted POST restores the exact live look: frame hidden, chip
+  styling removed, "Online", and normal series, bar and hero colours. A theme
+  switch while held re-applies the held colours for the new theme without
+  replaying the flash. The receiver itself is unchanged (`online=false` at
+  3000 ms) and waiting -> online works as before.
 
 ### Sparkline charts and history window
 
 - Four transparent, non-clickable sparkline objects are drawn by an
   `LV_EVENT_DRAW_MAIN` callback instead of `lv_chart`:
-  - CPU: 144x30 at (0,32) in the CPU card
-  - MEM: 144x20 at (0,30) in the MEM card
-  - DISK: 144x18 at (0,37) in the DISK card
-  - NET: 144x18 at (0,37) in the NET card
+  - CPU: 144x36 at (0,41) in the CPU card
+  - MEM: 144x28 at (0,41) in the MEM card
+  - DISK: 144x24 at (0,44) in the DISK card
+  - NET: 144x34 at (0,44) in the NET card
 - Six heap-allocated 300-point int32 arrays (CPU total, memory pressure, disk
   read/write, net receive/transmit; 6 x 300 = 7,200 bytes, allocated once at
   setup) hold the values from `MetricsStore`'s 300-slot (5 minute) ring.
@@ -239,43 +250,42 @@ Receiver state details:
 
 ### Cards
 
-- CPU (top-left): muted title "CPU"; headline H2 percent from `cpu_total_x10`
-  with one decimal (for example `35.2%`, `-` when unavailable); right small
-  `<N> cores` when `cpu` with cores is present; CPU total history chart with
-  fixed 0-100% scale label `0-100% 5m` on the title row. Below the chart is a
-  per-core strip: one cell per core (vertical muted track with primary fill
-  proportional to 0..100), one row for up to 16 cores, two rows for 17..32;
-  a measured 0 shows only the track, an unavailable core (`0xFF`) shows no
-  cell, and the strip is hidden when cores are unavailable. Cells have no
-  numeric labels.
-- MEM (top-right): muted title "MEM"; headline H2 `mem_pct` with right small
-  level name `normal`, `warning` or `critical` (level 0/1/2; warning and
-  critical use the destructive color, `-` when unavailable); memory pressure
-  history chart with fixed Y 0..100 and scale label `0-100% 5m`; a 144x8
-  stacked bar for app/wired/compressed using palette `chart[0..2]`, normalized
-  by the sum of available values (a missing field adds 0 width and shows `-`
-  in its legend; all missing or all zero leaves the bar empty, with no fake
-  data); compact SI legend lines `app <a> wired <w>`, `comp <c>` and
-  `swap ...`.
-  - Swap: when `swap_total > 0` and used is available,
-    `swap <used>/<total>`; when `swap_total == 0` and used is available,
-    `swap <used>` (no ratio or division); when swap used or total is missing,
-    `swap -`.
-- DISK (bottom-left): muted title "DISK"; headline 16 px `R <rate>` from
-  `disk_r`; small line `W <rate>` from `disk_w` plus right-aligned
-  `<rops>/<wops> op/s` with compact ops; read/write history chart (2 series,
-  gap-aware, adaptive Y scale); visible scale label `max <rate> 5m`, or
-  `no data 5m` when the window has no values; free-space bar 144x6 whose fill
-  is the free fraction `free/total` clamped to 0..100% (no fill when
-  `total == 0` or either value is missing, never 0/0) and a small caption
+Positions are inside the card content box (see Layout).
+- CPU (top-left): muted title "CPU" at (0,0); 24 px hero value at (0,13) from
+  `cpu_total_x10` with one decimal (for example `70.3%`, `-` when
+  unavailable; theme H1 role, foreground colour); CPU total history chart
+  144x36 at (0,41) with fixed 0-100% scale. Per-core strip at y=83, height 12:
+  a single row of up to 32 cells, one cell per core (vertical muted track with
+  primary fill proportional to 0..100). Cell width is
+  `cellW = min(12, floor((144 - (n-1)*2) / n))` for `n = core_count` (clamped
+  to 1..32), cell `k` at `x = k*(cellW + 2)`; 10 cores give 12x12 cells 14 px
+  apart and more cores shrink to fit one row (32 cores -> 2 px cells). A
+  measured 0 shows only the track, an unavailable core (`0xFF`) shows no cell,
+  and the strip is hidden when cores are unavailable. Cells have no numeric
+  labels. No "N cores" label and no scale label.
+- MEM (top-right): muted title "MEM" at (0,0); 24 px hero value at (0,13)
+  (`mem_pct`, theme H1 role, foreground colour); level name at right-aligned
+  y=19 in the 144 px content box: `normal`, `warning` or `critical` (level
+  0/1/2; normal muted, warning and critical destructive, `-` when
+  unavailable); memory pressure history chart 144x28 at (0,41) with fixed Y
+  0..100; a 144x10 stacked bar at (0,74) for app/wired/compressed using
+  palette `chart[0..2]`, normalized by the sum of available values (a missing
+  field adds 0 width; all missing or all zero leaves the bar empty, with no
+  fake data). No scale label and no legend lines: the app/wired, comp and
+  swap text lines and their formatting code are gone.
+- DISK (bottom-left): muted title "DISK" at (0,0); 16 px headline
+  `R <rate>` at (0,12) from `disk_r`; 12 px line `W <rate>` at (0,29) from
+  `disk_w`; read/write history chart 144x24 at (0,44) (2 series, gap-aware,
+  adaptive Y scale); free-space bar 144x6 at (0,71) whose fill is the free
+  fraction `free/total` clamped to 0..100% (no fill when `total == 0` or
+  either value is missing, never 0/0); 12 px caption at (0,78)
   `free <free> of <total>` when `total > 0`, else `free <free>` or `free -`.
-- NET (bottom-right): muted title "NET"; headline 16 px `RX <rate>` from
-  `net_rx`; small line `TX <rate>` from `net_tx` plus the interface name
-  right-aligned, truncated to at most 10 characters (longer names keep the
-  first 8 and add `..`, `-` when unavailable); receive/transmit history chart
-  (2 series, gap-aware, adaptive Y scale) with visible scale label
-  `max <rate> 5m` or `no data 5m`; small footer `pkts/s <rpk>/<tpk>` with
-  compact packet counts.
+  No ops/s label and no scale label.
+- NET (bottom-right): muted title "NET" at (0,0); 16 px headline
+  `RX <rate>` at (0,12) from `net_rx`; 12 px line `TX <rate>` at (0,29) from
+  `net_tx`; receive/transmit history chart 144x34 at (0,44) (2 series,
+  gap-aware, adaptive Y scale). The interface label and the pkts/s footer are
+  gone, as is the scale label.
 
 ### Adaptive scale and formatting
 
@@ -285,28 +295,22 @@ Receiver state details:
   least the maximum, with a minimum of 1000 B/s (for example 123456 -> 200000).
   The chart values are int32: the plot factor is 1 when the ceiling is at most
   1,000,000,000, otherwise 1000 (rates reach 1e12); the chart's Y maximum in
-  plot units is ceiling / factor. The scale label is
-  `max <formatRate(ceiling)> 5m`. If every value in the window is a measured
-  zero, the ceiling is 1000 B/s (`max 1.0 KB/s 5m`) and zeros plot at the
-  bottom row. If the window has no available values at all, the label is
-  `no data 5m` and the Y maximum is 1000 (plot units).
+  plot units is ceiling / factor. The ceiling scales the chart only; no scale
+  label is shown on screen. If every value in the window is a measured zero,
+  the ceiling is 1000 B/s and zeros plot at the bottom row. If the window has
+  no available values at all, the Y maximum is 1000 (plot units).
 - Rates are SI (1000-based), rounded half-up and carried into the next unit
   at 1000: B/s as an integer below 1000, then KB/s, MB/s, GB/s and TB/s with
   one decimal (for example 1790122 -> `1.8 MB/s`, 3456788 -> `3.5 MB/s`,
   173456 -> `173.5 KB/s`, 123456 -> `123.5 KB/s`, 999960 -> `1.0 MB/s`,
   1e12 -> `1.0 TB/s`).
-- Compact SI byte counts (legends) are rounded half-up with carry to the next
-  unit: units B, K, M, G, T, P; choose the largest unit whose scaled value is
-  below 1000; values below 10 get one decimal, 10 and above are integers, at
-  most 5 characters (`0B`, `512B`, `1.2K`, `12K`, `123K`, `1.2M`, `12M`,
-  `123M`, `1.2G`, `12G`, `123G`, `1.2T`, `12T`, `123T`, `1.2P`, `9.0P`;
-  999.6M rounds to `1.0G`, 12.345G to `12G`, and 2^53 to `9.0P`).
-- Compact ops and packet counts are rounded half-up with carry: plain integer
-  below 1000, otherwise k, M or G with one decimal below 10 and an integer at
-  10 and above (`999`, `1.2k`, `12k`, `123k`, `1.2M`, `1.2G`).
-- Missing values everywhere show an ASCII `-`, never 0. When a small-font row
-  would overflow the 144 px content box (for example a long rate next to ops),
-  the letter spacing is tightened slightly so both texts stay visible.
+- Compact SI byte counts (disk free caption) are rounded half-up with carry
+  to the next unit: units B, K, M, G, T, P; choose the largest unit whose
+  scaled value is below 1000; values below 10 get one decimal, 10 and above
+  are integers, at most 5 characters (`0B`, `512B`, `1.2K`, `12K`, `123K`,
+  `1.2M`, `12M`, `123M`, `1.2G`, `12G`, `123G`, `1.2T`, `12T`, `123T`, `1.2P`,
+  `9.0P`; 999.6M rounds to `1.0G`, 12.345G to `12G`, and 2^53 to `9.0P`).
+- Missing values everywhere show an ASCII `-`, never 0.
 - Sparklines use palette `chart[0..]` series colors, the memory stacked bar
   uses `chart[0..2]`, and bars (per-core cells, free-space bar) use the theme
   bar track and primary fill. While held, sparklines and the memory stacked
