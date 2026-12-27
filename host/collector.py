@@ -29,6 +29,7 @@ import json
 import math
 import os
 import plistlib
+import socket
 import struct
 import sys
 import time
@@ -1201,22 +1202,44 @@ def parse_url(url):
     return parsed.hostname, port, path
 
 
+def resolve_ipv4(host, port):
+    """Return the first IPv4 address for host from an AF_INET getaddrinfo.
+
+    .local names stall for seconds on macOS when AAAA is queried, so callers
+    resolve them IPv4-only. Raises OSError (gaierror) on failure.
+    """
+    infos = socket.getaddrinfo(host, port, socket.AF_INET)
+    for info in infos:
+        sockaddr = info[4]
+        if isinstance(sockaddr, tuple) and sockaddr and sockaddr[0]:
+            return sockaddr[0]
+    raise OSError("no IPv4 address for %s" % host)
+
+
 def post_once(host, port, path, body, timeout=DEFAULT_TIMEOUT, connection_factory=None):
     """POST one body on a fresh HTTP connection. Returns a result dict.
 
     Any 2xx status is accepted; anything else, a timeout or a connection error
-    is a failed POST. Never raises for network problems.
+    is a failed POST. Never raises for network problems. A host ending in
+    .local is resolved IPv4-only and connected by address, while the Host
+    header keeps the hostname.
     """
     factory = connection_factory or http.client.HTTPConnection
     status = None
     error = None
     conn = None
     try:
-        conn = factory(host, port, timeout=timeout)
+        connect_host = host
+        extra_headers = {}
+        if host.lower().endswith(".local"):
+            connect_host = resolve_ipv4(host, port)
+            extra_headers["Host"] = host if port == 80 else "%s:%d" % (host, port)
+        conn = factory(connect_host, port, timeout=timeout)
         conn.request("POST", path, body=body, headers={
             "Content-Type": "application/json",
             "Content-Length": str(len(body)),
             "Connection": "close",
+            **extra_headers,
         })
         resp = conn.getresponse()
         status = resp.status
@@ -1353,6 +1376,15 @@ def run(args, stdout=None, stderr=None, monotonic=time.monotonic, wallclock=time
     col = collector if collector is not None else MetricsCollector()
     state = SenderState()
 
+    def log_transition(event):
+        """Write one online/offline transition line, if observe reported one."""
+        if event == "online":
+            err.write("board online\n")
+            err.flush()
+        elif event == "offline":
+            err.write("board offline\n")
+            err.flush()
+
     # Startup baseline: discarded, so the first emitted sample has real rates.
     start = monotonic()
     col.sample(start)
@@ -1370,9 +1402,7 @@ def run(args, stdout=None, stderr=None, monotonic=time.monotonic, wallclock=time
         now_ms = int(now * 1000)
         if not print_mode:
             _, event = state.observe(now_ms)
-            if event == "offline":
-                err.write("board offline\n")
-                err.flush()
+            log_transition(event)
         groups = col.sample(now)
         ts_ms = int(wallclock() * 1000)
         obj = build_payload(seq, ts_ms, groups)
@@ -1398,10 +1428,10 @@ def run(args, stdout=None, stderr=None, monotonic=time.monotonic, wallclock=time
                     seq, status if status is not None else "none",
                     result["error"] or "unknown"))
                 err.flush()
+            # The POST can take up to the timeout, so the offline boundary may
+            # fall inside it: log any transition this observe reports.
             _, event = state.observe(post_ms)
-            if event == "online":
-                err.write("board online\n")
-                err.flush()
+            log_transition(event)
             last_ok = bool(result["ok"])
         emitted += 1
         seq += 1

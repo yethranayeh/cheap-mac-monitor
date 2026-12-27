@@ -15,6 +15,7 @@ import io
 import json
 import math
 import os
+import socket
 import struct
 import subprocess
 import sys
@@ -691,6 +692,107 @@ def test_post_once(ck):
     ck.check("post_once: the two connections are distinct objects", fac.conns[0] is not fac.conns[1])
 
 
+class _FakeDNS:
+    """Patch socket.getaddrinfo for the duration of a with-block."""
+
+    def __init__(self, answer="127.0.0.1", error=None):
+        self.answer = answer
+        self.error = error
+        self.calls = []
+
+    def __call__(self, host, port, family=0, *args, **kwargs):
+        self.calls.append((host, port, family))
+        if self.error is not None:
+            raise self.error
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "",
+                 (self.answer, port))]
+
+    def __enter__(self):
+        self._real = collector.socket.getaddrinfo
+        collector.socket.getaddrinfo = self
+        return self
+
+    def __exit__(self, *exc):
+        collector.socket.getaddrinfo = self._real
+        return False
+
+
+def test_post_local_ipv4(ck):
+    body = b'{"v":1}'
+
+    # .local: AF_INET resolution, connect to IPv4 literal, Host header keeps hostname
+    with _FakeDNS("127.0.0.1") as dns:
+        fac = _ConnScript([200])
+        r = collector.post_once("board.local", 80, "/metrics", body, timeout=0.5,
+                                connection_factory=fac)
+        ck.eq("post_once .local: 200 accepted via resolved address",
+              r, {"ok": True, "status": 200, "error": None})
+        ck.eq("post_once .local: resolver queried with AF_INET",
+              dns.calls, [("board.local", 80, socket.AF_INET)])
+        ck.eq("post_once .local: factory connects to the IPv4 literal",
+              fac.calls, [("127.0.0.1", 80, 0.5)])
+        req = fac.conns[0].requests[0]
+        ck.check("post_once .local: Host header keeps the hostname, JSON headers intact",
+                 req[3].get("Host") == "board.local"
+                 and req[3].get("Content-Type") == "application/json"
+                 and req[3].get("Content-Length") == str(len(body))
+                 and req[3].get("Connection") == "close", repr(req))
+        ck.check("post_once .local: connection closed after the POST", fac.conns[0].closed)
+
+    with _FakeDNS("127.0.0.1") as dns:
+        fac = _ConnScript([200])
+        collector.post_once("BOARD.LOCAL", 8086, "/metrics", body, connection_factory=fac)
+        ck.eq("post_once .local: suffix match is case-insensitive",
+              dns.calls, [("BOARD.LOCAL", 8086, socket.AF_INET)])
+        ck.eq("post_once .local: non-default port kept on the connection",
+              fac.calls, [("127.0.0.1", 8086, collector.DEFAULT_TIMEOUT)])
+        ck.eq("post_once .local: Host header carries host:port for non-80",
+              fac.conns[0].requests[0][3].get("Host"), "BOARD.LOCAL:8086")
+
+    # .local resolution failure -> failed POST dict, no raise, no connection attempt
+    with _FakeDNS(error=socket.gaierror(-2, "Name or service not known")) as dns:
+        fac = _ConnScript([200])
+        r = collector.post_once("board.local", 80, "/metrics", body, connection_factory=fac)
+        ck.check("post_once .local: resolution failure -> ok False, error set, no raise",
+                 r["ok"] is False and r["status"] is None
+                 and isinstance(r["error"], str) and "gaierror" in r["error"], repr(r))
+        ck.eq("post_once .local: resolution failure opens no connection", fac.calls, [])
+
+    # .local: one fresh connection per POST, resolved per call
+    with _FakeDNS("127.0.0.1") as dns:
+        fac = _ConnScript([200, 200])
+        collector.post_once("board.local", 80, "/p", body, connection_factory=fac)
+        collector.post_once("board.local", 80, "/p", body, connection_factory=fac)
+        ck.eq("post_once .local: each POST opens a fresh connection", len(fac.conns), 2)
+        ck.check("post_once .local: the two connections are distinct objects",
+                 fac.conns[0] is not fac.conns[1])
+        ck.eq("post_once .local: resolution happens per POST", len(dns.calls), 2)
+
+    # non-.local hosts are never resolved and get no explicit Host header
+    with _FakeDNS("127.0.0.1", error=AssertionError("must not resolve")) as dns:
+        fac = _ConnScript([200])
+        r = collector.post_once("127.0.0.1", 8086, "/metrics", body, timeout=0.5,
+                                connection_factory=fac)
+        ck.eq("post_once non-.local: no resolver call", dns.calls, [])
+        ck.eq("post_once non-.local: factory still gets the original host",
+              fac.calls, [("127.0.0.1", 8086, 0.5)])
+        ck.check("post_once non-.local: no Host header added",
+                 "Host" not in fac.conns[0].requests[0][3]
+                 and r == {"ok": True, "status": 200, "error": None},
+                 repr((r, fac.conns[0].requests)))
+
+    # run() with a .local URL goes through the IPv4-only path
+    with _FakeDNS("127.0.0.1") as dns:
+        code, out, err, fac, clock = _run_url("http://board.local/metrics", 1, 1.0, 0.5, [200])
+        ck.eq("run(url .local): exit 0 after accepted POST", code, 0)
+        ck.eq("run(url .local): resolver queried with AF_INET",
+              dns.calls, [("board.local", 80, socket.AF_INET)])
+        ck.eq("run(url .local): connection opened to the IPv4 literal",
+              fac.calls, [("127.0.0.1", 80, 0.5)])
+        ck.eq("run(url .local): Host header keeps the hostname",
+              fac.conns[0].requests[0][3].get("Host"), "board.local")
+
+
 def test_sender_state(ck):
     st = collector.SenderState()
     ck.check("SenderState: never received -> offline at any time",
@@ -764,13 +866,38 @@ class _StubCollector:
         }
 
 
-def _run_url(url, samples, interval, timeout, script):
+class _SlowFailScript(_ConnScript):
+    """_ConnScript whose failed POSTs take time: the clock advances in getresponse.
+
+    Simulates a timeout-scale failed POST so the post-POST observe happens
+    later than the pre-POST observe.
+    """
+
+    def __init__(self, script, clock, delay):
+        super().__init__(script)
+        self._clock = clock
+        self._delay = delay
+
+    def __call__(self, host, port, timeout=None):
+        conn = super().__call__(host, port, timeout)
+        if conn.outcome != 200:
+            orig = conn.getresponse
+
+            def slow_getresponse():
+                self._clock.t += self._delay
+                return orig()
+
+            conn.getresponse = slow_getresponse
+        return conn
+
+
+def _run_url(url, samples, interval, timeout, script, clock=None, fac=None):
     parser = collector.build_arg_parser()
     args = parser.parse_args(["--url", url, "--samples", str(samples),
                               "--interval", str(interval), "--timeout", str(timeout)])
     out, err = io.StringIO(), io.StringIO()
-    clock = _FakeClock()
-    fac = _ConnScript(script)
+    clock = clock if clock is not None else _FakeClock()
+    fac = fac if fac is not None else _ConnScript(script)
     code = collector.run(args, stdout=out, stderr=err, monotonic=clock.monotonic,
                          wallclock=clock.wallclock, sleep=clock.sleep,
                          connection_factory=fac, collector=_StubCollector())
@@ -822,6 +949,41 @@ def test_run_loop(ck):
     ck.check("run(url): 'board online', 'board offline', then the failure line",
              lines == ["board online", "board offline",
                        "POST failed seq=1 status=500 error=HTTP 500"], repr(lines))
+
+    # Regression: a failed POST takes timeout-scale time, so the 3000 ms offline
+    # boundary falls inside it. The pre-POST observe sees online (~1 s after the
+    # accepted POST), the post-POST observe (~3.2 s after) sees offline: that
+    # transition must still be logged once, and recovery logs 'board online' once.
+    clock = _FakeClock()
+    fac = _SlowFailScript([200, "raise_timeout", 200], clock, 2.2)
+    code, out, err, fac, clock = _run_url("http://127.0.0.1:9/metrics", 3, 1.0, 0.5,
+                                          [], clock=clock, fac=fac)
+    ck.eq("run(url offline across POST): exit 0 when the last POST recovered", code, 0)
+    lines = err.splitlines()
+    transitions = [l for l in lines if l in ("board online", "board offline")]
+    ck.eq("run(url offline across POST): offline logged once, online on recovery",
+          transitions, ["board online", "board offline", "board online"])
+    ck.eq("run(url offline across POST): exactly one 'board offline' line",
+          lines.count("board offline"), 1)
+    ck.check("run(url offline across POST): failure line precedes 'board offline'",
+             len(lines) == 4
+             and lines[1].startswith("POST failed seq=1 status=none error=")
+             and lines[2] == "board offline", repr(lines))
+
+    # The pre-POST observe already catches the offline boundary: the post-POST
+    # observe must not log a duplicate 'board offline'.
+    clock = _FakeClock()
+    fac = _SlowFailScript([200, 500, 500], clock, 0.5)
+    code, out, err, fac, clock = _run_url("http://127.0.0.1:9/metrics", 3, 4.0, 0.5,
+                                          [], clock=clock, fac=fac)
+    ck.eq("run(url offline pre-POST): exit 1 when the last POST failed", code, 1)
+    lines = err.splitlines()
+    ck.eq("run(url offline pre-POST): exactly one 'board offline' line",
+          lines.count("board offline"), 1)
+    ck.check("run(url offline pre-POST): online, offline, then two failure lines",
+             lines == ["board online", "board offline",
+                       "POST failed seq=1 status=500 error=HTTP 500",
+                       "POST failed seq=2 status=500 error=HTTP 500"], repr(lines))
 
     # --print mode through run(): no network, exit 0
     parser = collector.build_arg_parser()
@@ -1211,6 +1373,7 @@ SECTIONS = (
     ("default-route parse", test_parse_default_route),
     ("disk sampler", test_disk_sampler),
     ("post_once", test_post_once),
+    ("post_once .local IPv4 path", test_post_local_ipv4),
     ("SenderState", test_sender_state),
     ("run loop with injected fakes", test_run_loop),
     ("CLI --print schema", test_cli_print_schema),
