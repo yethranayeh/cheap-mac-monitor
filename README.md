@@ -7,6 +7,10 @@
   </picture>
 </p>
 
+<p align="center">
+  <img title="cheap-mac-monitor overview" src="assets/screenshots/overview-dark-light.png" alt="cheap-mac-monitor overview page on the CYD display in dark and light mode" width="640">
+</p>
+
 cheap-mac-monitor is a desk display project that aims to show realtime macOS
 metrics on a CYD (Cheap Yellow Display, ESP32-2432S028)
 
