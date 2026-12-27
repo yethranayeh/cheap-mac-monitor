@@ -23,6 +23,8 @@
 // The board answers as crd.local. A saved network is never printed on Serial.
 
 #include <WiFi.h>
+#include <lwip/sockets.h>  // send(MSG_DONTWAIT) for the non-blocking /screen.bmp stream
+#include <errno.h>
 #include <ESPmDNS.h>
 #include <WebServer.h>
 #include <Preferences.h>
@@ -1836,11 +1838,97 @@ static void putLE(uint8_t *p, uint32_t v, int bytes) {
   for (int i = 0; i < bytes; i++) p[i] = v >> (8 * i);
 }
 
-// Reads the screen back from the display, one line at a time, so no
-// framebuffer is needed. BMP stores the bottom line first, in BGR order.
+// The readback is streamed from loop() in small chunks instead of blocking the
+// HTTP handler for the whole frame, so POST /metrics and the other endpoints
+// keep being served during a transfer. NetworkClient copies share the socket
+// handle, so the copy keeps the connection open after the handler returns and
+// WebServer goes back to accepting new clients.
+#define SCREEN_LINE_BYTES (SCREEN_W * 3)  // 960, already a multiple of 4
+#define SCREEN_CHUNK_LINES 4              // lines converted and queued per chunk
+
+static NetworkClient screenClient;  // copied from server.client(), keeps the socket alive
+static bool screenActive = false;
+static int screenNextY = 0;
+// Pending chunk: up to SCREEN_CHUNK_LINES converted lines waiting for socket
+// space. Sends use a non-blocking send(MSG_DONTWAIT) on the client's socket
+// rather than NetworkClient::write(), which waits in select() for up to 1 s per
+// retry when the lwIP send buffer is full. Nothing in this path waits: a slow
+// or stalled client only leaves bytes pending, and loop() tries again on its
+// next iteration, so POSTs and other endpoints are never held up.
+static uint8_t screenChunk[SCREEN_CHUNK_LINES * SCREEN_LINE_BYTES];
+static size_t screenChunkLen = 0;   // valid bytes in screenChunk
+static size_t screenChunkSent = 0;  // bytes already accepted by the socket
+
+// Ends the current readback, if any, and closes its connection.
+static void screenStop(void) {
+  if (!screenActive) return;
+  screenActive = false;
+  screenChunkLen = 0;
+  screenChunkSent = 0;
+  screenClient.stop();
+  screenClient = NetworkClient();
+}
+
+// Pushes pending bytes to the socket without waiting. Returns true when the
+// chunk is fully sent, false when the socket accepted nothing (EAGAIN) or the
+// stream was stopped.
+static bool screenFlushChunk(int fd) {
+  while (screenChunkSent < screenChunkLen) {
+    ssize_t n = send(fd, screenChunk + screenChunkSent, screenChunkLen - screenChunkSent,
+                     MSG_DONTWAIT);
+    if (n > 0) {
+      screenChunkSent += (size_t)n;
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return false;
+    screenStop();  // hard socket error or closed peer
+    return false;
+  }
+  return true;
+}
+
+// One non-blocking step, bottom line first, with R and B swapped in place (BMP
+// stores BGR): send pending bytes, and only once the chunk is empty read the
+// next SCREEN_CHUNK_LINES lines and try to send them right away. When the last
+// chunk is out the response is complete and the client is closed.
+static void screenStep(void) {
+  if (!screenActive) return;
+  int fd = screenClient.fd();
+  if (fd < 0 || !screenClient.connected()) {
+    screenStop();
+    return;
+  }
+  if (!screenFlushChunk(fd)) return;  // still pending, or stopped
+  screenChunkLen = 0;
+  screenChunkSent = 0;
+  if (screenNextY < 0) {  // last chunk fully sent
+    screenStop();
+    return;
+  }
+
+  int lines = 0;
+  while (lines < SCREEN_CHUNK_LINES && screenNextY >= 0) {
+    uint8_t *dst = screenChunk + (size_t)lines * SCREEN_LINE_BYTES;
+    tft.readRectRGB(0, screenNextY, SCREEN_W, 1, dst);
+    for (int x = 0; x < SCREEN_W; x++) {
+      uint8_t r = dst[x * 3];
+      dst[x * 3] = dst[x * 3 + 2];
+      dst[x * 3 + 2] = r;
+    }
+    screenNextY--;
+    lines++;
+  }
+  screenChunkLen = (size_t)lines * SCREEN_LINE_BYTES;
+
+  if (screenFlushChunk(fd) && screenNextY < 0) screenStop();
+}
+
+// Sends the response and the 54-byte BMP header, then hands the socket to
+// screenStep(); the pixel data is read from the display by loop().
 static void handleScreen(void) {
-  const uint32_t lineBytes = SCREEN_W * 3;  // 960, already a multiple of 4
-  const uint32_t pixelBytes = lineBytes * SCREEN_H;
+  screenStop();  // a new request replaces a stream still running
+
+  const uint32_t pixelBytes = SCREEN_LINE_BYTES * SCREEN_H;
   uint8_t header[54] = {'B', 'M'};
   putLE(header + 2, 54 + pixelBytes, 4);
   putLE(header + 10, 54, 4);  // pixel data offset
@@ -1855,16 +1943,9 @@ static void handleScreen(void) {
   server.send(200, "image/bmp", "");
   server.sendContent((const char *)header, sizeof(header));
 
-  static uint8_t line[SCREEN_W * 3];
-  for (int y = SCREEN_H - 1; y >= 0; y--) {
-    tft.readRectRGB(0, y, SCREEN_W, 1, line);
-    for (int x = 0; x < SCREEN_W; x++) {
-      uint8_t r = line[x * 3];
-      line[x * 3] = line[x * 3 + 2];
-      line[x * 3 + 2] = r;
-    }
-    server.sendContent((const char *)line, lineBytes);
-  }
+  screenClient = server.client();
+  screenNextY = SCREEN_H - 1;
+  screenActive = true;
 }
 
 // ---------------------------------------------------------------- Wi-Fi
@@ -2116,6 +2197,19 @@ void setup() {
 void loop() {
   server.handleClient();
   improvPoll();
+
+  // While a /screen.bmp readback is streaming, only HTTP is served and the next
+  // chunk is pushed without waiting for socket space: the display is not
+  // repainted, so the BMP is one coherent frame of what is on the LCD. UI
+  // refreshes, theme changes and the held transition that fall inside a
+  // transfer are skipped here and apply on the next loop iteration after the
+  // stream ends.
+  if (screenActive) {
+    screenStep();
+    updateWifi(millis());
+    delay(3);
+    return;
+  }
 
   if (pendingTheme) {
     pendingTheme = false;

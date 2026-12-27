@@ -109,7 +109,7 @@ Port 80. Use `http://crd.local/` while on Wi-Fi. JSON replies unless noted.
 | GET | `/` | Plain-text status lines: `uptime_s`, `online`, `received`, `last_age_ms`, `accepted`, `rejected_400`, `rejected_413`, `last_status`, `history_slots`, `history_capacity`, `theme`, `wifi`, `ip`, `rssi`, `heap_free`. |
 | GET | `/debug` | JSON receiver state and last accepted payload: `online`, `received`, `elapsed_ms`, `accepted`, `rejected_400`, `rejected_413`, `last_status`, `history_slots`, `history_capacity`, `history_bytes`, `last`, `raw`. |
 | GET | `/stats` | Plain-text timings and counters: heap, LVGL memory, flush/frame/render/handler timings, UI refreshes, metrics counters, theme, last tap and action, Wi-Fi status and RSSI. |
-| GET | `/screen.bmp` | Current screen read back from the display as a 320x240 24-bit bottom-up BMP (230,454 bytes). |
+| GET | `/screen.bmp` | Current screen read back from the display as a 320x240 24-bit bottom-up BMP (230,454 bytes). The readback is streamed in small chunks from the main loop (about 2 s) without waiting for socket space, so POST `/metrics` and the status endpoints keep being served during the transfer; a slow or stalled client only stretches the transfer and does not block them. The display content is held for the transfer so the BMP is one frame; UI refreshes, theme changes and the held transition that fall inside a transfer apply when it ends. |
 | GET | `/api/settings` | `{"theme":"dark"}` or `{"theme":"light"}`. |
 | POST | `/api/settings` | Form or query parameter `theme=dark` or `theme=light`; persisted and applied, replies with the settings JSON. Any other `theme` value returns 400 and the text `theme is dark or light`; missing or unknown parameters are ignored. |
 
@@ -327,6 +327,6 @@ curl http://crd.local/debug
 (`--url http://crd.local/metrics`) or run a mock receiver on `127.0.0.1`; see
 `docs/protocol.md`.
 
-When testing on the board, the UI refresh is gated at 250 ms and
-`/screen.bmp` blocks the loop while it reads the display, so wait about 0.5 s
-after a POST before requesting a screenshot.
+When testing on the board, the UI refresh is gated at 250 ms, so wait about
+0.5 s after a POST before requesting a screenshot for it to show; `/screen.bmp`
+no longer blocks the loop, so a screenshot does not interrupt incoming POSTs.
