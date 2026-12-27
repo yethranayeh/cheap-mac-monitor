@@ -1,0 +1,7 @@
+# Build output, local secrets (secrets.h.example stays tracked), tool artifacts
+build/
+*.build/
+secrets.h
+.DS_Store
+__pycache__/
+*.pyc
