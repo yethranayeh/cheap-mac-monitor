@@ -134,14 +134,30 @@ Receiver state details:
 
 ## Screen
 
-- Header (320x32): title "macOS metrics", a small muted status label
-  ("Online", "Offline" or "No data") and a theme button ("Light" in dark mode,
-  "Dark" in light mode). The theme button and `/api/settings` use the same
-  saved `theme` key and log `theme light` or `theme dark`.
+- Header (320x32): title "macOS metrics", a small muted status label and a
+  theme button ("Light" in dark mode, "Dark" in light mode). The status label
+  reads "Online" while samples keep arriving, "No data" before the first
+  accepted sample, and "HELD • <age>" while the screen is frozen. The theme
+  button and `/api/settings` use the same saved `theme` key and log
+  `theme light` or `theme dark`.
+- Held chip: while held, the existing status label is restyled as a solid
+  amber pill (no separate object): x=142, y=7, height 18, 8 px horizontal
+  padding, circle radius, amber background with amber-on text (`#fbbf24`
+  background / `#09090b` text in dark, `#b45309` / `#ffffff` in light). The
+  age in the text ticks every second: `Ns` below 100 s, `Nm` below 6000 s,
+  else `Nh` (for example "HELD • 3s", "HELD • 1m"). Once online again the
+  label returns to the plain muted label at (142, 9) showing "Online".
 - Palette: zinc base with blue accent, dark (default) and light palettes built
   with `lv_theme_shadcn_palette_make` (base zinc, accent blue). Switching the
   theme updates the theme, chart series colors, bar fills, stacked segments
-  and the destructive level label.
+  and the destructive level label. Quiet zinc palette copies (`palQuietDark`,
+  `palQuietLight`) carry the held-state colours for the card contents; the
+  global theme always stays on the normal dark/light palette so the header,
+  surfaces and theme button keep the blue accent.
+  - Quiet dark: chart `chart[0..2]` `#a1a1aa`, `#71717b`, `#52525c`; primary
+    `#52525c`; hero value-dim `#d4d4d8`.
+  - Quiet light: chart `chart[0..2]` `#71717b`, `#52525c`, `#3f3f46`; primary
+    `#71717b`; hero value-dim `#3f3f46`.
 
 ### Layout
 
@@ -152,12 +168,32 @@ Receiver state details:
   - MEM: x=162, y=35, w=154, h=110 (top-right)
   - DISK: x=4, y=148, w=154, h=90 (bottom-left)
   - NET: x=162, y=148, w=154, h=90 (bottom-right)
-- Offline (no accepted POST for 3 s) or no samples yet: the four cards are
-  hidden so stale or zero values are never shown, and an opaque CARD overlay
-  covers the whole card area (x=4, y=35, w=312, h=203). It shows the H1
-  heading "Offline", the detail "No samples yet. Waiting for the host." before
-  the first sample or "No metrics for N s." after it, and "last sample seq N"
-  when the last sample carries a sequence number.
+- Waiting (no accepted sample yet): the four cards are hidden so zero values
+  are never shown, and an opaque CARD overlay covers the whole card area
+  (x=4, y=35, w=312, h=203). It shows the H1 heading "Offline", the detail "No
+  samples yet. Waiting for the host.", and "last sample seq N" only when a
+  last sample carries a sequence number. The same overlay and text stay as
+  before until the first accepted POST.
+- Held/frozen (a sample exists and no accepted POST for 3 s): the four cards
+  stay visible showing the last sample and its history charts, and the
+  waiting overlay is hidden. A non-layout overlay frame is shown above the
+  cards: x=2, y=33, w=316, h=206, 2 px amber border (`#fbbf24` dark,
+  `#b45309` light), radius 12, transparent background, non-clickable, created
+  last on the screen. It wraps the 2x2 card area without changing any card
+  geometry, padding or content position (no layout shift). Entering held from
+  online plays a one-shot ~320 ms flash (opacity 0 -> cover, transform scale
+  1.012 -> 1.0, cubic-bezier 0.23/1/0.32/1); age ticks and theme switches do
+  not replay it. While held, inside the cards only: sparkline chart series and
+  MEM stacked segments use the quiet zinc series, bar fills (per-core cells,
+  disk free-space bar) use the quiet primary, and the CPU/MEM H2 hero values
+  use value-dim. DISK/NET 16 px headlines, small labels, legends and the MEM
+  level label (destructive for warning/critical) keep their live colours;
+  surfaces, header, theme button and labels keep live colours too. The next
+  accepted POST restores the exact live look: frame hidden, chip styling
+  removed, "Online", and normal series, bar and hero colours. A theme switch
+  while held re-applies the held colours for the new theme without replaying
+  the flash. The receiver itself is unchanged (`online=false` at 3000 ms) and
+  waiting -> online works as before.
 
 ### Sparkline charts and history window
 
@@ -178,9 +214,10 @@ Receiver state details:
 - Gap semantics: a missing slot or an unavailable series in a slot is
   `LV_CHART_POINT_NONE` and is never zero-filled. A measured zero plots at the
   bottom row inside the chart.
-- Rendering: the draw callback reads the active palette at draw time (series
-  colors `chart[0]`/`chart[1]`, faint `border` grid lines at top, middle and
-  bottom), maps the 300 slots to the pixel columns of the widget width (at
+- Rendering: the draw callback reads the active palette at draw time (the
+  quiet palette while held; series colors `chart[0]`/`chart[1]`, faint
+  `border` grid lines at top, middle and bottom), maps the 300 slots to the
+  pixel columns of the widget width (at
   144 px, column `x` covers slots
   `iStart = (x*300 + 143) / 144` through
   `iEnd = min(299, ((x+1)*300 + 143) / 144 - 1)`, so each column holds 2-3
@@ -196,7 +233,9 @@ Receiver state details:
   recursion.
 - Charts are refilled and invalidated (`lv_obj_invalidate`) when a new sample
   is accepted, on an online transition, and on a theme switch; not on every
-  loop iteration. `applyPaletteToWidgets` invalidates the four chart objects.
+  loop iteration. `applyPaletteToWidgets` invalidates the four chart objects,
+  and also runs on held/online transitions and theme switches while held so
+  the quiet or live colours show immediately.
 
 ### Cards
 
@@ -270,7 +309,10 @@ Receiver state details:
   the letter spacing is tightened slightly so both texts stay visible.
 - Sparklines use palette `chart[0..]` series colors, the memory stacked bar
   uses `chart[0..2]`, and bars (per-core cells, free-space bar) use the theme
-  bar track and primary fill.
+  bar track and primary fill. While held, sparklines and the memory stacked
+  bar read the quiet palette `chart[0..2]`, bars use the quiet primary fill,
+  and the CPU/MEM hero values use value-dim; everything else keeps its live
+  colour.
 
 ## Trying it
 

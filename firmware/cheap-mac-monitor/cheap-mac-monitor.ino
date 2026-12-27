@@ -130,9 +130,33 @@ static const lv_theme_shadcn_palette_t *activePalette(void) {
   return themeLight ? &palLight : &palDark;
 }
 
+// Quiet (Dusk) copies of the active palette for the held/frozen state. The
+// global theme always stays on activePalette(); only the custom-drawn charts,
+// MEM segments and bar fills read the quiet chart series and quiet primary.
+static lv_theme_shadcn_palette_t palQuietDark;
+static lv_theme_shadcn_palette_t palQuietLight;
+
+static const lv_theme_shadcn_palette_t *quietPalette(void) {
+  return themeLight ? &palQuietLight : &palQuietDark;
+}
+
+static lv_color_t amberSolid(void) {
+  return themeLight ? lv_color_hex(0xb45309) : lv_color_hex(0xfbbf24);
+}
+
+static lv_color_t amberOn(void) {
+  return themeLight ? lv_color_hex(0xffffff) : lv_color_hex(0x09090b);
+}
+
+static lv_color_t frozenValueDim(void) {
+  return themeLight ? lv_color_hex(0x3f3f46) : lv_color_hex(0xd4d4d8);
+}
+
 // Header
 static lv_obj_t *statusLabel;
 static lv_obj_t *themeBtnLabel;
+// Held/frozen frame (overlay above the cards, created last on the screen)
+static lv_obj_t *holdFrame;
 // Offline overlay
 static lv_obj_t *offlinePanel;
 static lv_obj_t *offlineDetail;
@@ -202,7 +226,8 @@ static bool bodyOverflow = false;
 
 // Metrics UI refresh bookkeeping.
 static uint32_t lastUiRefresh = 0;
-static int uiState = -1;  // 0 waiting, 1 online, 2 offline
+static int uiState = -1;  // 0 waiting, 1 online, 2 held (frozen)
+static bool uiFrozen = false;
 static uint32_t uiAccepted = 0;
 static bool uiHasSeq = false;
 static int64_t uiSeq = 0;
@@ -332,9 +357,90 @@ static void setLevelLabelColor(int level) {
   lv_obj_set_style_text_color(memLevelLabel, c, 0);
 }
 
+// Bar indicators (per-core cells, disk free space) use the theme's primary
+// fill. While frozen a local indicator override gives them the quiet primary;
+// on recovery the override is removed so the theme fill applies again.
+static void setBarFillQuiet(lv_obj_t *bar, bool quiet) {
+  if (!bar) return;
+  if (quiet) {
+    lv_obj_set_style_bg_color(bar, quietPalette()->primary, LV_PART_INDICATOR);
+  } else {
+    lv_obj_remove_local_style_prop(bar, LV_STYLE_BG_COLOR, LV_PART_INDICATOR);
+  }
+}
+
+// The header status label doubles as the solid amber HELD pill while frozen
+// and returns to the plain muted label at (142, 9) on recovery.
+static void styleStatusChip(bool frozen) {
+  if (!statusLabel) return;
+  if (frozen) {
+    lv_obj_set_pos(statusLabel, 142, 7);
+    lv_obj_set_height(statusLabel, 18);
+    lv_obj_set_style_radius(statusLabel, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(statusLabel, amberSolid(), 0);
+    lv_obj_set_style_bg_opa(statusLabel, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(statusLabel, amberOn(), 0);
+    lv_obj_set_style_pad_left(statusLabel, 8, 0);
+    lv_obj_set_style_pad_right(statusLabel, 8, 0);
+    lv_obj_set_style_pad_top(statusLabel, 2, 0);
+    lv_obj_set_style_pad_bottom(statusLabel, 0, 0);
+  } else {
+    lv_obj_remove_local_style_prop(statusLabel, LV_STYLE_RADIUS, 0);
+    lv_obj_remove_local_style_prop(statusLabel, LV_STYLE_BG_COLOR, 0);
+    lv_obj_remove_local_style_prop(statusLabel, LV_STYLE_BG_OPA, 0);
+    lv_obj_remove_local_style_prop(statusLabel, LV_STYLE_TEXT_COLOR, 0);
+    lv_obj_remove_local_style_prop(statusLabel, LV_STYLE_PAD_LEFT, 0);
+    lv_obj_remove_local_style_prop(statusLabel, LV_STYLE_PAD_RIGHT, 0);
+    lv_obj_remove_local_style_prop(statusLabel, LV_STYLE_PAD_TOP, 0);
+    lv_obj_remove_local_style_prop(statusLabel, LV_STYLE_PAD_BOTTOM, 0);
+    lv_obj_remove_local_style_prop(statusLabel, LV_STYLE_HEIGHT, 0);
+    lv_obj_set_pos(statusLabel, 142, 9);
+  }
+}
+
+// One-shot 320 ms frame flash on entering frozen (online -> held only):
+// opacity 0 -> cover, scale 1.012 -> 1.0, cubic-bezier(0.23, 1, 0.32, 1).
+static void frameFlashExecCb(void *var, int32_t v) {
+  lv_obj_t *o = (lv_obj_t *)var;
+  if (!o) return;
+  int32_t opa = (v * 255 + 500) / 1000;
+  int32_t scale = 259 - (3 * v + 500) / 1000;  // 259 = 1.012, 256 = 1.0
+  if (opa < 0) opa = 0;
+  if (opa > 255) opa = 255;
+  lv_obj_set_style_opa(o, (lv_opa_t)opa, 0);
+  lv_obj_set_style_transform_scale(o, scale, 0);
+}
+
+static void resetFrameFlash(void) {
+  if (!holdFrame) return;
+  lv_anim_delete(holdFrame, frameFlashExecCb);
+  lv_obj_set_style_opa(holdFrame, LV_OPA_COVER, 0);
+  lv_obj_set_style_transform_scale(holdFrame, 256, 0);
+}
+
+static void startFrameFlash(void) {
+  if (!holdFrame) return;
+  lv_anim_delete(holdFrame, frameFlashExecCb);
+  lv_obj_set_style_opa(holdFrame, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_transform_scale(holdFrame, 259, 0);
+  lv_anim_t a;
+  lv_anim_init(&a);
+  lv_anim_set_var(&a, holdFrame);
+  lv_anim_set_exec_cb(&a, frameFlashExecCb);
+  lv_anim_set_values(&a, 0, 1000);
+  lv_anim_set_duration(&a, 320);
+  lv_anim_set_path_cb(&a, lv_anim_path_custom_bezier3);
+  lv_anim_set_bezier3_param(&a, (int16_t)LV_BEZIER_VAL_FLOAT(0.23),
+                            (int16_t)LV_BEZIER_VAL_FLOAT(1.0),
+                            (int16_t)LV_BEZIER_VAL_FLOAT(0.32),
+                            (int16_t)LV_BEZIER_VAL_FLOAT(1.0));
+  lv_anim_start(&a);
+}
+
 static void applyPaletteToWidgets(const lv_theme_shadcn_palette_t *pal) {
-  // Sparklines read their colors from activePalette() at draw time; redraw
-  // them now so a theme switch is visible immediately.
+  // Sparklines read their colors from activePalette() (or quietPalette() while
+  // frozen) at draw time; redraw them now so a theme or state change shows
+  // immediately.
   if (cpuChart) lv_obj_invalidate(cpuChart);
   if (memChart) lv_obj_invalidate(memChart);
   if (diskChart) lv_obj_invalidate(diskChart);
@@ -342,9 +448,29 @@ static void applyPaletteToWidgets(const lv_theme_shadcn_palette_t *pal) {
   // Bars (per-core cells, disk free space) use the theme bar styles, so the
   // palette switch restyles their track and primary fill on its own.
   if (memBar) lv_obj_set_style_bg_color(memBar, pal->muted, 0);
+  const lv_theme_shadcn_palette_t *segPal = uiFrozen ? quietPalette() : pal;
   for (int i = 0; i < 3; i++) {
-    if (memSeg[i]) lv_obj_set_style_bg_color(memSeg[i], pal->chart[i], 0);
+    if (memSeg[i]) lv_obj_set_style_bg_color(memSeg[i], segPal->chart[i], 0);
   }
+  for (int i = 0; i < cmm::kMaxCores; i++) setBarFillQuiet(coreBars[i], uiFrozen);
+  setBarFillQuiet(diskFreeBar, uiFrozen);
+  // Hero values (H2) go value-dim while frozen; live inherits card foreground.
+  if (cpuValueLabel) {
+    if (uiFrozen) {
+      lv_obj_set_style_text_color(cpuValueLabel, frozenValueDim(), 0);
+    } else {
+      lv_obj_remove_local_style_prop(cpuValueLabel, LV_STYLE_TEXT_COLOR, 0);
+    }
+  }
+  if (memValueLabel) {
+    if (uiFrozen) {
+      lv_obj_set_style_text_color(memValueLabel, frozenValueDim(), 0);
+    } else {
+      lv_obj_remove_local_style_prop(memValueLabel, LV_STYLE_TEXT_COLOR, 0);
+    }
+  }
+  if (holdFrame) lv_obj_set_style_border_color(holdFrame, amberSolid(), 0);
+  styleStatusChip(uiFrozen);
   setLevelLabelColor(uiMemLevel);
 }
 
@@ -424,7 +550,7 @@ static void sparkDrawCb(lv_event_t *e) {
   int id = (int)(intptr_t)lv_event_get_user_data(e);
   if (!obj || !layer || id < 0 || id >= CHART_COUNT) return;
 
-  const lv_theme_shadcn_palette_t *pal = activePalette();
+  const lv_theme_shadcn_palette_t *pal = uiFrozen ? quietPalette() : activePalette();
   const int32_t *ser[2] = {NULL, NULL};
   int nSeries = 1;
   switch (id) {
@@ -665,6 +791,28 @@ static void buildUI(void) {
   lv_obj_set_width(offlineDetail, 284);
   offlineSeq = makeLabel(offlinePanel, LV_THEME_SHADCN_TEXT_MUTED, 14, 104, "");
   lv_obj_add_flag(offlineSeq, LV_OBJ_FLAG_HIDDEN);
+
+  // Held/frozen frame: non-interactive amber outline around the 2x2 card area
+  // (x=2..318, y=33..239), created last so it draws above the cards.
+  holdFrame = lv_obj_create(scr);
+  lv_theme_shadcn_set_surface(holdFrame, LV_THEME_SHADCN_SURFACE_TRANSPARENT);
+  lv_obj_set_pos(holdFrame, 2, 33);
+  lv_obj_set_size(holdFrame, 316, 206);
+  lv_obj_remove_flag(holdFrame, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_remove_flag(holdFrame, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_pad_all(holdFrame, 0, 0);
+  lv_obj_set_style_bg_opa(holdFrame, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(holdFrame, 2, 0);
+  lv_obj_set_style_border_color(holdFrame, amberSolid(), 0);
+  lv_obj_set_style_border_opa(holdFrame, LV_OPA_COVER, 0);
+  lv_obj_set_style_radius(holdFrame, 12, 0);
+  lv_obj_set_style_shadow_width(holdFrame, 0, 0);
+  lv_obj_set_style_outline_width(holdFrame, 0, 0);
+  lv_obj_set_style_transform_pivot_x(holdFrame, lv_pct(50), 0);
+  lv_obj_set_style_transform_pivot_y(holdFrame, lv_pct(50), 0);
+  lv_obj_set_style_transform_scale(holdFrame, 256, 0);
+  lv_obj_set_style_opa(holdFrame, LV_OPA_COVER, 0);
+  lv_obj_add_flag(holdFrame, LV_OBJ_FLAG_HIDDEN);
 }
 
 // ---------------------------------------------------------------- metrics UI
@@ -1165,9 +1313,20 @@ static void fillHistoryCharts(uint32_t now) {
   if (netChart) lv_obj_invalidate(netChart);
 }
 
+// Prototype ageLabel(): seconds under 100 s, minutes under 6000 s, else hours.
+static void formatAgeLabel(char *out, size_t n, uint32_t s) {
+  if (s < 100) {
+    snprintf(out, n, "%lus", (unsigned long)s);
+  } else if (s < 6000) {
+    snprintf(out, n, "%lum", (unsigned long)(s / 60));
+  } else {
+    snprintf(out, n, "%luh", (unsigned long)(s / 3600));
+  }
+}
+
 // Refreshes the metrics screen at most every 250 ms: computes the receiver
-// state (0 waiting, 1 online, 2 offline) and updates labels and charts only
-// when a sample, state, theme or displayed age second changes.
+// state (0 waiting, 1 online, 2 held/frozen) and updates labels and charts
+// only when a sample, state, theme or displayed age second changes.
 static void refreshMetricsUi(uint32_t now) {
   if ((uint32_t)(now - lastUiRefresh) < UI_REFRESH_MS) return;
   lastUiRefresh = now;
@@ -1190,12 +1349,13 @@ static void refreshMetricsUi(uint32_t now) {
   bool stateChanged = (state != uiState);
   bool acceptedChanged = (accepted != uiAccepted);
   bool themeChanged = pendingTheme || uiDirty;
+  int prevState = uiState;
 
   if (stateChanged) {
     if (state == 1) {
       Serial.println("metrics: online");
     } else if (state == 2) {
-      Serial.printf("metrics: offline (%lu ms)\n", (unsigned long)age);
+      Serial.printf("metrics: held (%lu ms)\n", (unsigned long)age);
     }
   }
   uiState = state;
@@ -1206,19 +1366,44 @@ static void refreshMetricsUi(uint32_t now) {
   uiDirty = false;
   pendingTheme = false;
 
-  lv_label_set_text(statusLabel, state == 1 ? "Online" : (state == 2 ? "Offline" : "No data"));
-  if (state == 1) {
-    lv_obj_remove_flag(cpuCard, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_remove_flag(memCard, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_remove_flag(diskCard, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_remove_flag(netCard, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(offlinePanel, LV_OBJ_FLAG_HIDDEN);
+  if (state == 2) {
+    char ageTxt[16], chip[32];
+    formatAgeLabel(ageTxt, sizeof ageTxt, ageS);
+    snprintf(chip, sizeof chip, "HELD \xE2\x80\xA2 %s", ageTxt);
+    lv_label_set_text(statusLabel, chip);
   } else {
+    lv_label_set_text(statusLabel, state == 1 ? "Online" : "No data");
+  }
+  if (state == 0) {
     lv_obj_add_flag(cpuCard, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(memCard, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(diskCard, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(netCard, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(offlinePanel, LV_OBJ_FLAG_HIDDEN);
+  } else {
+    lv_obj_remove_flag(cpuCard, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(memCard, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(diskCard, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(netCard, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(offlinePanel, LV_OBJ_FLAG_HIDDEN);
+  }
+
+  bool frozen = (state == 2);
+  if (frozen != uiFrozen) {
+    uiFrozen = frozen;
+    if (frozen) {
+      if (holdFrame) lv_obj_remove_flag(holdFrame, LV_OBJ_FLAG_HIDDEN);
+      // One-shot flash only when entering from online, never on age ticks.
+      if (prevState == 1) {
+        startFrameFlash();
+      } else {
+        resetFrameFlash();
+      }
+    } else {
+      resetFrameFlash();
+      if (holdFrame) lv_obj_add_flag(holdFrame, LV_OBJ_FLAG_HIDDEN);
+    }
+    applyPaletteToWidgets(activePalette());
   }
 
   updateOverviewLabels(s);
@@ -1864,6 +2049,18 @@ void setup() {
                                LV_THEME_SHADCN_ACCENT_BLUE, true);
   lv_theme_shadcn_palette_make(&palLight, LV_THEME_SHADCN_BASE_ZINC,
                                LV_THEME_SHADCN_ACCENT_BLUE, false);
+  // Quiet (Dusk) copies: same palette with only the chart series and primary
+  // replaced by zinc tones, used inside cards while frozen.
+  palQuietDark = palDark;
+  palQuietDark.chart[0] = lv_color_hex(0xa1a1aa);
+  palQuietDark.chart[1] = lv_color_hex(0x71717b);
+  palQuietDark.chart[2] = lv_color_hex(0x52525c);
+  palQuietDark.primary = lv_color_hex(0x52525c);
+  palQuietLight = palLight;
+  palQuietLight.chart[0] = lv_color_hex(0x71717b);
+  palQuietLight.chart[1] = lv_color_hex(0x52525c);
+  palQuietLight.chart[2] = lv_color_hex(0x3f3f46);
+  palQuietLight.primary = lv_color_hex(0x71717b);
 
   lv_init();
   lv_tick_set_cb(tickCb);

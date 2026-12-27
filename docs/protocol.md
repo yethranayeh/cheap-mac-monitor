@@ -121,6 +121,10 @@ refresh last-seen.
 - Never received: offline from boot.
 - Rejected (`400`/`413`) requests do not refresh `last_seen`; the next `200`
   brings it back online.
+- Going offline does not clear the screen: after an accepted sample, the
+  overview firmware keeps the last sample visible and shows a held/frozen
+  state (see `firmware/README.md`). The wire states and endpoints above are
+  unchanged.
 
 ### History ring
 
