@@ -1,5 +1,12 @@
 # cheap-mac-monitor
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/banner-dark.svg">
+    <img title="cheap-mac-monitor banner" src="assets/branding/banner-light.svg" alt="Cheap Mac Monitor banner" width="560">
+  </picture>
+</p>
+
 cheap-mac-monitor is a desk display project that aims to show realtime macOS
 metrics on a CYD (Cheap Yellow Display, ESP32-2432S028)
 
