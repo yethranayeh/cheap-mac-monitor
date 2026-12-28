@@ -17,6 +17,8 @@ Reusable pieces for tests:
     encode_payload         compact UTF-8 JSON body, at most 1024 bytes
     validate_payload       strict sender-side validation, returns error list
     post_once              one fresh HTTP POST, returns a result dict
+    KeepAliveSender        one persistent HTTP/1.1 keep-alive sender connection
+    SenderPool             two sender workers; POSTs run off the sample tick
     MetricsCollector       live sampler; sample(now) returns the four groups
     collect_samples        generator of sanitized samples without network
 """
@@ -29,9 +31,12 @@ import json
 import math
 import os
 import plistlib
+import queue
+import select
 import socket
 import struct
 import sys
+import threading
 import time
 from ctypes import (POINTER, byref, c_char_p, c_int, c_int32, c_long, c_size_t,
                     c_ubyte, c_uint, c_uint32, c_uint64, c_void_p)
@@ -54,7 +59,8 @@ OFFLINE_MS = 3000
 MIN_RATE_INTERVAL = 0.5
 MAX_RATE_INTERVAL = 3.0
 DEFAULT_INTERVAL = 1.0
-DEFAULT_TIMEOUT = 0.8
+DEFAULT_TIMEOUT = 1.5
+URL_WORKERS = 2
 
 ALLOWED_TOP_KEYS = ("v", "ts", "seq", "cpu", "mem", "disk", "net")
 GROUP_KEYS = {
@@ -1165,8 +1171,8 @@ class SenderState:
     2^32 < offline_ms. Never accepted means offline.
     """
 
-    def __init__(self, offline_ms=OFFLINE_MS):
-        self.offline_ms = int(offline_ms)
+    def __init__(self, offline_ms=None):
+        self.offline_ms = int(OFFLINE_MS if offline_ms is None else offline_ms)
         self.last_seen_ms = None
         self.observed_online = False
 
@@ -1262,6 +1268,222 @@ def post_once(host, port, path, body, timeout=DEFAULT_TIMEOUT, connection_factor
 
 
 # ---------------------------------------------------------------------------
+# Sender: persistent keep-alive connections and asynchronous worker pool
+# ---------------------------------------------------------------------------
+
+class KeepAliveSender:
+    """One persistent HTTP/1.1 keep-alive POST connection.
+
+    Owned by a single sender worker and never shared between threads. post()
+    sends one sequential request on the current connection and reuses it when
+    the response allows keep-alive. The connection is closed and reopened
+    (re-resolving .local names IPv4-only) after a server close, timeout or
+    any error; a response carrying Connection: close (or HTTP/1.0) also
+    triggers a reconnect on the next POST. Never raises for network problems.
+    """
+
+    def __init__(self, host, port, path, timeout=DEFAULT_TIMEOUT,
+                 connection_factory=None, monotonic=time.monotonic):
+        self.host = host
+        self.port = int(port)
+        self.path = path
+        self.timeout = timeout
+        self._factory = connection_factory or http.client.HTTPConnection
+        self._monotonic = monotonic
+        self._local = str(host).lower().endswith(".local")
+        self._conn = None
+        self._headers = {}
+
+    def _open(self):
+        connect_host = self.host
+        headers = {}
+        if self._local:
+            connect_host = resolve_ipv4(self.host, self.port)
+            headers["Host"] = self.host if self.port == 80 else "%s:%d" % (self.host, self.port)
+        self._headers = headers
+        self._conn = self._factory(connect_host, self.port, timeout=self.timeout)
+        return self._conn
+
+    def close(self):
+        conn = self._conn
+        self._conn = None
+        self._headers = {}
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _stale(conn):
+        """True when a reused connection's peer already closed the socket."""
+        if not hasattr(conn, "sock"):
+            return False
+        sock = conn.sock
+        if sock is None:
+            return True
+        try:
+            readable, _, _ = select.select([sock], [], [], 0)
+            if not readable:
+                return False
+            return sock.recv(1, socket.MSG_PEEK) == b""
+        except Exception:
+            return True
+
+    def post(self, body):
+        """POST one body on the persistent connection; return (result, rtt_ms)."""
+        status = None
+        error = None
+        close_after = False
+        start = self._monotonic()
+        try:
+            if self._conn is not None and self._stale(self._conn):
+                self.close()
+            conn = self._conn
+            if conn is None:
+                conn = self._open()
+            headers = {
+                "Content-Type": "application/json",
+                "Content-Length": str(len(body)),
+                "Connection": "keep-alive",
+            }
+            headers.update(self._headers)
+            conn.request("POST", self.path, body=body, headers=headers)
+            resp = conn.getresponse()
+            status = resp.status
+            close_after = bool(getattr(resp, "will_close", False))
+            try:
+                resp.read()
+            except Exception:
+                close_after = True
+        except Exception as exc:
+            error = "%s: %s" % (type(exc).__name__, exc)
+            close_after = True
+        end = self._monotonic()
+        if close_after:
+            self.close()
+        ok = status is not None and 200 <= status < 300
+        if not ok and error is None:
+            error = "HTTP %d" % status if status is not None else "no response"
+        return {"ok": ok, "status": status, "error": error}, (end - start) * 1000.0
+
+
+class SenderPool:
+    """Fixed pool of persistent sender workers.
+
+    submit() never waits for the network: each sample is queued and one of
+    the worker threads POSTs it on its own keep-alive connection. drain()
+    waits for every submitted attempt to finish. stderr writes, sender state
+    updates and attempt-log appends are serialized under one lock so lines
+    from different threads never interleave.
+    """
+
+    def __init__(self, host, port, path, timeout, state, err, log_lock,
+                 attempt_log=None, monotonic=time.monotonic,
+                 connection_factory=None, workers=URL_WORKERS):
+        self.host = host
+        self.port = port
+        self.path = path
+        self.timeout = timeout
+        self._state = state
+        self._err = err
+        self._lock = log_lock
+        self._attempt_log = attempt_log
+        self._monotonic = monotonic
+        self._connection_factory = connection_factory
+        self._queue = queue.Queue()
+        self._results = {}
+        self._threads = []
+        for index in range(workers):
+            thread = threading.Thread(target=self._worker, name="sender-%d" % index,
+                                      daemon=True)
+            thread.start()
+            self._threads.append(thread)
+
+    def _worker(self):
+        sender = KeepAliveSender(self.host, self.port, self.path, timeout=self.timeout,
+                                 connection_factory=self._connection_factory,
+                                 monotonic=self._monotonic)
+        try:
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    self._queue.task_done()
+                    break
+                seq, body, emit_ms = item
+                try:
+                    result, rtt_ms = sender.post(body)
+                except Exception as exc:  # defensive: post() normally never raises
+                    result = {"ok": False, "status": None,
+                              "error": "%s: %s" % (type(exc).__name__, exc)}
+                    rtt_ms = 0.0
+                post_ms = int(self._monotonic() * 1000)
+                try:
+                    self._record(seq, emit_ms, result, rtt_ms, post_ms)
+                except Exception:
+                    with self._lock:
+                        self._results[seq] = False
+                finally:
+                    self._queue.task_done()
+        finally:
+            sender.close()
+
+    def _record(self, seq, emit_ms, result, rtt_ms, post_ms):
+        ok = bool(result.get("ok"))
+        status = result.get("status")
+        error = result.get("error")
+        with self._lock:
+            if ok:
+                self._state.record_accepted(post_ms)
+            else:
+                self._err.write("POST failed seq=%d status=%s error=%s\n" % (
+                    seq, status if status is not None else "none",
+                    error or "unknown"))
+                self._err.flush()
+            _, event = self._state.observe(post_ms)
+            if event == "online":
+                self._err.write("board online\n")
+                self._err.flush()
+            elif event == "offline":
+                self._err.write("board offline\n")
+                self._err.flush()
+            if self._attempt_log is not None:
+                record = {
+                    "seq": seq,
+                    "emit_ms": emit_ms,
+                    "ok": ok,
+                    "status": status,
+                    "error": error,
+                    "rtt_ms": round(float(rtt_ms), 3),
+                }
+                try:
+                    self._attempt_log.write(json.dumps(
+                        record, separators=(",", ":"), allow_nan=False) + "\n")
+                    self._attempt_log.flush()
+                except (ValueError, OSError):
+                    pass
+            self._results[seq] = ok
+
+    def submit(self, seq, body, emit_ms):
+        self._queue.put((seq, body, emit_ms))
+
+    def drain(self):
+        """Wait until every submitted POST attempt has finished."""
+        self._queue.join()
+
+    def result_ok(self, seq):
+        with self._lock:
+            return bool(self._results.get(seq, False))
+
+    def close(self, wait=True):
+        for _ in self._threads:
+            self._queue.put(None)
+        if wait:
+            for thread in self._threads:
+                thread.join(timeout=max(2.0, float(self.timeout) + 2.0))
+
+
+# ---------------------------------------------------------------------------
 # CLI loop
 # ---------------------------------------------------------------------------
 
@@ -1271,15 +1493,33 @@ modes:
       Print one compact JSON line per sample to stdout and flush it. Nothing
       else is written to stdout. --url and --print are mutually exclusive.
   --url URL
-      POST each sample to URL (for example http://HOST/metrics) as
-      application/json with Connection: close, on a fresh HTTP connection per
-      sample. Any 2xx response is accepted; any other status, timeout or
-      connection error is a failed POST. seq starts at 0 and increments for
-      every attempted POST (resets on process restart); ts is the wall-clock
-      epoch in milliseconds taken per attempt. A failed POST never stops the
-      loop; the next tick retries with a fresh connection. Failure lines and
-      online/offline transitions go to stderr only. Online means an accepted
-      2xx arrived less than 3000 ms ago (uint32 wrap-safe).
+      POST each sample to URL as application/json over persistent HTTP/1.1
+      keep-alive connections (Connection: keep-alive), with two sender worker
+      connections so a slow or timed-out POST never delays the next 1 Hz
+      sample tick. The recommended persistent endpoint is
+      http://HOST:81/metrics; http://HOST/metrics on port 80 still works and
+      older receivers that send Connection: close or close after each
+      response are handled transparently by reconnecting. Each worker sends
+      sequential requests on its connection, reuses it across responses, and
+      reconnects (re-resolving .local names IPv4-only, Host header keeps the
+      hostname) after a server close, timeout or error. Timeout applies per
+      POST (default 1.5 s). Any 2xx response is accepted; any other status,
+      timeout or connection error is a failed POST. Sampling and tick
+      scheduling stay exact on the monotonic clock; POSTs run asynchronously
+      and are never retried. seq starts at 0 and increments once per emitted
+      sample (resets on process restart); ts is the wall-clock epoch in
+      milliseconds taken per attempt. Failure lines and online/offline
+      transitions go to stderr only (stdout stays empty). Online means an
+      accepted 2xx arrived less than 3000 ms ago (uint32 wrap-safe), checked
+      at every tick even when no response arrives. With --samples N the loop
+      waits for all N attempts to finish before returning.
+  --attempt-log FILE
+      Truncate FILE at start and append one compact JSON object per completed
+      POST, one line per attempt, flushed immediately:
+      {"seq":N,"emit_ms":M,"ok":bool,"status":int|null,"error":str|null,"rtt_ms":R}
+      emit_ms is the tick emission time in monotonic milliseconds relative to
+      loop start; rtt_ms is the actual send-to-response duration (excluding
+      queue wait). Failure lines and transitions are not written there.
 
 rate rules:
   The first reading at startup is a baseline only; the first emitted sample
@@ -1329,13 +1569,17 @@ def build_arg_parser():
     parser.add_argument("--interval", type=_positive_float, default=DEFAULT_INTERVAL,
                         metavar="SECONDS", help="seconds between samples (default: 1.0)")
     parser.add_argument("--timeout", type=_positive_float, default=DEFAULT_TIMEOUT,
-                        metavar="SECONDS", help="POST timeout in seconds (default: 0.8)")
+                        metavar="SECONDS", help="POST timeout in seconds (default: 1.5)")
+    parser.add_argument("--attempt-log", metavar="FILE", default=None,
+                        help="truncate FILE and write one compact JSON object per "
+                             "completed POST (seq, emit_ms, ok, status, error, rtt_ms)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--print", dest="print_stdout", action="store_true",
                       help="print one compact JSON line per sample to stdout "
                            "(default when --url is not given)")
     mode.add_argument("--url", metavar="URL",
-                      help="POST each sample to URL, e.g. http://HOST/metrics")
+                      help="POST each sample to URL, e.g. http://HOST:81/metrics "
+                           "(persistent keep-alive; port 80 still works)")
     return parser
 
 
@@ -1375,6 +1619,7 @@ def run(args, stdout=None, stderr=None, monotonic=time.monotonic, wallclock=time
     target = None if print_mode else parse_url(args.url)
     col = collector if collector is not None else MetricsCollector()
     state = SenderState()
+    log_lock = threading.Lock()
 
     def log_transition(event):
         """Write one online/offline transition line, if observe reported one."""
@@ -1385,62 +1630,77 @@ def run(args, stdout=None, stderr=None, monotonic=time.monotonic, wallclock=time
             err.write("board offline\n")
             err.flush()
 
-    # Startup baseline: discarded, so the first emitted sample has real rates.
-    start = monotonic()
-    col.sample(start)
-    next_tick = start + interval
-
-    seq = 0
-    emitted = 0
-    limit = args.samples
-    last_ok = True
-    while limit is None or emitted < limit:
-        delay = next_tick - monotonic()
-        if delay > 0:
-            sleep(delay)
-        now = monotonic()
-        now_ms = int(now * 1000)
+    pool = None
+    attempt_file = None
+    normal_exit = False
+    try:
+        attempt_path = getattr(args, "attempt_log", None)
+        if attempt_path:
+            attempt_file = open(attempt_path, "w", encoding="utf-8")
         if not print_mode:
-            _, event = state.observe(now_ms)
-            log_transition(event)
-        groups = col.sample(now)
-        ts_ms = int(wallclock() * 1000)
-        obj = build_payload(seq, ts_ms, groups)
-        body = encode_payload(obj)
-        if print_mode:
-            try:
-                out.write(body.decode("utf-8") + "\n")
-                out.flush()
-            except BrokenPipeError:
-                # The reader closed stdout early: stop quietly.
-                _redirect_stdout_to_devnull(out)
-                return 0
-        else:
             host, port, path = target
-            result = post_once(host, port, path, body, timeout=args.timeout,
-                               connection_factory=connection_factory)
-            post_ms = int(monotonic() * 1000)
-            if result["ok"]:
-                state.record_accepted(post_ms)
+            pool = SenderPool(host, port, path, float(args.timeout), state, err,
+                              log_lock, attempt_log=attempt_file, monotonic=monotonic,
+                              connection_factory=connection_factory)
+
+        # Startup baseline: discarded, so the first emitted sample has real rates.
+        start = monotonic()
+        col.sample(start)
+        next_tick = start + interval
+
+        seq = 0
+        emitted = 0
+        limit = args.samples
+        while limit is None or emitted < limit:
+            delay = next_tick - monotonic()
+            if delay > 0:
+                sleep(delay)
+            now = monotonic()
+            now_ms = int(now * 1000)
+            if not print_mode:
+                # Offline is detected here at ticks even when no POST response
+                # arrives; workers also observe on every completed attempt.
+                with log_lock:
+                    _, event = state.observe(now_ms)
+                    log_transition(event)
+            groups = col.sample(now)
+            ts_ms = int(wallclock() * 1000)
+            obj = build_payload(seq, ts_ms, groups)
+            body = encode_payload(obj)
+            if print_mode:
+                try:
+                    out.write(body.decode("utf-8") + "\n")
+                    out.flush()
+                except BrokenPipeError:
+                    # The reader closed stdout early: stop quietly.
+                    _redirect_stdout_to_devnull(out)
+                    return 0
             else:
-                status = result["status"]
-                err.write("POST failed seq=%d status=%s error=%s\n" % (
-                    seq, status if status is not None else "none",
-                    result["error"] or "unknown"))
-                err.flush()
-            # The POST can take up to the timeout, so the offline boundary may
-            # fall inside it: log any transition this observe reports.
-            _, event = state.observe(post_ms)
-            log_transition(event)
-            last_ok = bool(result["ok"])
-        emitted += 1
-        seq += 1
-        next_tick += interval
-        after = monotonic()
-        if next_tick <= after:
-            skip = int((after - next_tick) // interval) + 1
-            next_tick += skip * interval
-    return 0 if print_mode else (0 if last_ok else 1)
+                emit_ms = int(round((now - start) * 1000.0))
+                pool.submit(seq, body, emit_ms)
+            emitted += 1
+            seq += 1
+            next_tick += interval
+            after = monotonic()
+            if next_tick <= after:
+                skip = int((after - next_tick) // interval) + 1
+                next_tick += skip * interval
+        if print_mode:
+            normal_exit = True
+            return 0
+        # Wait for every emitted attempt before reporting the last seq's result.
+        pool.drain()
+        last_ok = pool.result_ok(seq - 1)
+        normal_exit = True
+        return 0 if last_ok else 1
+    finally:
+        if pool is not None:
+            pool.close(wait=normal_exit)
+        if attempt_file is not None:
+            try:
+                attempt_file.close()
+            except Exception:
+                pass
 
 
 def main(argv=None):

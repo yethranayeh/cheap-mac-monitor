@@ -15,10 +15,14 @@ import io
 import json
 import math
 import os
+import re
 import socket
+import socketserver
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 sys.dont_write_bytecode = True  # keep host/ and tools/ free of __pycache__
@@ -596,8 +600,9 @@ def test_disk_sampler(ck):
 # ---------------------------------------------------------------------------
 
 class _FakeResponse:
-    def __init__(self, status):
+    def __init__(self, status, will_close=False):
         self.status = status
+        self.will_close = will_close
 
     def read(self):
         return b"{}"
@@ -781,16 +786,40 @@ def test_post_local_ipv4(ck):
                  and r == {"ok": True, "status": 200, "error": None},
                  repr((r, fac.conns[0].requests)))
 
-    # run() with a .local URL goes through the IPv4-only path
+    # run() with a .local URL goes through the IPv4-only path, persistent sender
     with _FakeDNS("127.0.0.1") as dns:
-        code, out, err, fac, clock = _run_url("http://board.local/metrics", 1, 1.0, 0.5, [200])
-        ck.eq("run(url .local): exit 0 after accepted POST", code, 0)
-        ck.eq("run(url .local): resolver queried with AF_INET",
-              dns.calls, [("board.local", 80, socket.AF_INET)])
-        ck.eq("run(url .local): connection opened to the IPv4 literal",
-              fac.calls, [("127.0.0.1", 80, 0.5)])
-        ck.eq("run(url .local): Host header keeps the hostname",
-              fac.conns[0].requests[0][3].get("Host"), "board.local")
+        seq_fac = _SeqFactory({})
+        code, out, err, fac, clock = _run_url("http://board.local/metrics", 2, 1.0, 0.5,
+                                              fac=seq_fac)
+        ck.eq("run(url .local): exit 0 after accepted POSTs", code, 0)
+        ck.check("run(url .local): resolver queried with AF_INET only",
+                 len(dns.calls) >= 1
+                 and all(call == ("board.local", 80, socket.AF_INET) for call in dns.calls),
+                 repr(dns.calls))
+        ck.check("run(url .local): every connection opened to the IPv4 literal",
+                 len(fac.calls) >= 1
+                 and all(call[0] == "127.0.0.1" and call[1] == 80 and call[2] == 0.5
+                         for call in fac.calls), repr(fac.calls))
+        ck.check("run(url .local): Host header keeps the hostname on every request",
+                 len(fac.requests) == 2
+                 and all(req[4].get("Host") == "board.local" for req in fac.requests),
+                 repr(fac.requests))
+
+    # persistent URL with an explicit port 81: Host carries host:port
+    with _FakeDNS("127.0.0.1") as dns:
+        seq_fac = _SeqFactory({})
+        code, out, err, fac, clock = _run_url("http://board.local:81/metrics", 1, 1.0, 0.5,
+                                              fac=seq_fac)
+        ck.eq("run(url .local:81): exit 0 after accepted POST", code, 0)
+        ck.eq("run(url .local:81): resolver queried with AF_INET",
+              dns.calls, [("board.local", 81, socket.AF_INET)])
+        ck.check("run(url .local:81): connection opened to the IPv4 literal:81",
+                 len(fac.calls) == 1 and fac.calls[0][0] == "127.0.0.1"
+                 and fac.calls[0][1] == 81, repr(fac.calls))
+        ck.check("run(url .local:81): Host header carries host:port",
+                 len(fac.requests) == 1
+                 and fac.requests[0][4].get("Host") == "board.local:81",
+                 repr(fac.requests))
 
 
 def test_sender_state(ck):
@@ -866,124 +895,732 @@ class _StubCollector:
         }
 
 
-class _SlowFailScript(_ConnScript):
-    """_ConnScript whose failed POSTs take time: the clock advances in getresponse.
+class _ScriptedConn:
+    """Fake keep-alive connection returning one scripted outcome per request."""
 
-    Simulates a timeout-scale failed POST so the post-POST observe happens
-    later than the pre-POST observe.
-    """
+    def __init__(self, outcomes, clock=None):
+        self.outcomes = list(outcomes)
+        self.clock = clock
+        self.requests = []
+        self.closed = False
+        self._pending = None
 
-    def __init__(self, script, clock, delay):
-        super().__init__(script)
-        self._clock = clock
-        self._delay = delay
+    def request(self, method, path, body=None, headers=None):
+        self.requests.append((method, path, body, headers or {}))
+        outcome = self.outcomes.pop(0) if self.outcomes else 200
+        self._pending = outcome
+        if isinstance(outcome, dict) and outcome.get("request_exc") is not None:
+            raise outcome["request_exc"]
+
+    def getresponse(self):
+        outcome = self._pending
+        self._pending = None
+        if isinstance(outcome, str):
+            if outcome == "raise_connect":
+                raise OSError("connection refused")
+            if outcome == "raise_timeout":
+                raise TimeoutError("timed out")
+            if outcome == "raise_conn":
+                raise ConnectionResetError("connection reset")
+            if outcome == "raise_badstatus":
+                raise http.client.HTTPException("bad status line")
+        if isinstance(outcome, tuple):
+            if outcome[0] == "sleep":
+                _, status, delay, will_close = outcome
+                if self.clock is not None:
+                    self.clock.t += delay
+                return _FakeResponse(status, will_close=will_close)
+            if outcome[0] == "status":
+                _, status, will_close = outcome
+                return _FakeResponse(status, will_close=will_close)
+        if isinstance(outcome, dict):
+            if outcome.get("raise") is not None:
+                raise outcome["raise"]
+            if self.clock is not None and outcome.get("delay"):
+                self.clock.t += outcome["delay"]
+            return _FakeResponse(outcome.get("status", 200),
+                                 will_close=outcome.get("will_close", False))
+        return _FakeResponse(outcome)
+
+    def close(self):
+        self.closed = True
+
+
+class _PersistentFactory:
+    """Connection factory handing out one _ScriptedConn per new connection."""
+
+    def __init__(self, scripts, clock=None):
+        self.scripts = list(scripts)
+        self.clock = clock
+        self.calls = []
+        self.conns = []
 
     def __call__(self, host, port, timeout=None):
-        conn = super().__call__(host, port, timeout)
-        if conn.outcome != 200:
-            orig = conn.getresponse
-
-            def slow_getresponse():
-                self._clock.t += self._delay
-                return orig()
-
-            conn.getresponse = slow_getresponse
+        self.calls.append((host, port, timeout))
+        script = self.scripts.pop(0) if self.scripts else []
+        conn = _ScriptedConn(script, clock=self.clock)
+        self.conns.append(conn)
         return conn
 
 
-def _run_url(url, samples, interval, timeout, script, clock=None, fac=None):
+class _Outcome:
+    def __init__(self, status=200, request_exc=None, exc=None, will_close=False,
+                 delay=0.0, wait=None):
+        self.status = status
+        self.request_exc = request_exc
+        self.exc = exc
+        self.will_close = will_close
+        self.delay = delay
+        self.wait = wait
+
+
+class _BodyConn:
+    """Fake persistent connection whose outcome is keyed by the body's seq."""
+
+    def __init__(self, factory):
+        self.factory = factory
+        self.requests = []
+        self.closed = False
+        self._pending = None
+        self._pending_seq = None
+
+    def request(self, method, path, body=None, headers=None):
+        text = body.decode("utf-8") if isinstance(body, bytes) else body
+        try:
+            seq = json.loads(text)["seq"]
+        except Exception:
+            seq = None
+        outcome = self.factory.outcome_for(seq)
+        with self.factory.lock:
+            self.factory.requests.append((seq, method, path, body, headers or {}))
+        self.requests.append((method, path, body, headers or {}))
+        self._pending = outcome
+        self._pending_seq = seq
+        if outcome.request_exc is not None:
+            raise outcome.request_exc
+
+    def getresponse(self):
+        outcome = self._pending
+        self._pending = None
+        if outcome.wait is not None:
+            outcome.wait.wait(5.0)
+        if outcome.delay:
+            time.sleep(outcome.delay)
+        with self.factory.lock:
+            self.factory.completed.append(self._pending_seq)
+        if outcome.exc is not None:
+            raise outcome.exc
+        return _FakeResponse(outcome.status, will_close=outcome.will_close)
+
+    def close(self):
+        self.closed = True
+
+
+class _SeqFactory:
+    """Thread-safe connection factory with outcomes keyed by payload seq."""
+
+    def __init__(self, outcomes=None):
+        self.outcomes = dict(outcomes or {})
+        self.lock = threading.Lock()
+        self.calls = []
+        self.conns = []
+        self.requests = []
+        self.completed = []
+
+    def __call__(self, host, port, timeout=None):
+        with self.lock:
+            self.calls.append((host, port, timeout))
+            conn = _BodyConn(self)
+            self.conns.append(conn)
+            return conn
+
+    def outcome_for(self, seq):
+        with self.lock:
+            return self.outcomes.get(seq, _Outcome(200))
+
+
+class _LockedStream:
+    """Tiny thread-safe text stream for polling run() output from another thread."""
+
+    def __init__(self):
+        self._parts = []
+        self._lock = threading.Lock()
+
+    def write(self, text):
+        with self._lock:
+            self._parts.append(text)
+        return len(text)
+
+    def flush(self):
+        pass
+
+    def getvalue(self):
+        with self._lock:
+            return "".join(self._parts)
+
+
+class _HTTPServer:
+    """Minimal threaded HTTP/1.1 loopback server for collector run() tests."""
+
+    def __init__(self, handler, send_close_header=True):
+        self.handler = handler
+        self.send_close_header = send_close_header
+        self.lock = threading.Lock()
+        self.requests = []
+        self.conn_seq = 0
+        outer = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                sock = self.request
+                sock.settimeout(5.0)
+                with outer.lock:
+                    outer.conn_seq += 1
+                    conn_id = outer.conn_seq
+                buf = b""
+                req_index = 0
+                while True:
+                    while b"\r\n\r\n" not in buf:
+                        try:
+                            chunk = sock.recv(4096)
+                        except Exception:
+                            return
+                        if not chunk:
+                            return
+                        buf += chunk
+                    head, _, buf = buf.partition(b"\r\n\r\n")
+                    lines = head.decode("iso-8859-1").split("\r\n")
+                    request_line = lines[0].split(" ")
+                    headers = {}
+                    for line in lines[1:]:
+                        if ":" in line:
+                            key, value = line.split(":", 1)
+                            headers[key.strip().lower()] = value.strip()
+                    try:
+                        length = int(headers.get("content-length", "0") or "0")
+                    except ValueError:
+                        length = 0
+                    while len(buf) < length:
+                        try:
+                            chunk = sock.recv(4096)
+                        except Exception:
+                            return
+                        if not chunk:
+                            return
+                        buf += chunk
+                    body, buf = buf[:length], buf[length:]
+                    try:
+                        seq = json.loads(body.decode("utf-8")).get("seq")
+                    except Exception:
+                        seq = None
+                    record = {
+                        "seq": seq,
+                        "conn_id": conn_id,
+                        "index": req_index,
+                        "arrived": time.monotonic(),
+                        "path": request_line[1] if len(request_line) > 1 else "",
+                        "headers": headers,
+                    }
+                    with outer.lock:
+                        outer.requests.append(record)
+                    status, resp_body, delay, close = outer.handler(record)
+                    if delay > 0:
+                        time.sleep(delay)
+                    payload = resp_body if isinstance(resp_body, bytes) else resp_body.encode("utf-8")
+                    reasons = {200: "OK", 400: "Bad Request", 413: "Payload Too Large",
+                               500: "Internal Server Error"}
+                    conn_header = "close" if (close and outer.send_close_header) else "keep-alive"
+                    raw = ("HTTP/1.1 %d %s\r\nContent-Type: application/json\r\n"
+                           "Content-Length: %d\r\nConnection: %s\r\n\r\n" % (
+                               status, reasons.get(status, "Status"), len(payload),
+                               conn_header)).encode("ascii") + payload
+                    record["responded"] = time.monotonic()
+                    try:
+                        sock.sendall(raw)
+                    except Exception:
+                        return
+                    req_index += 1
+                    if close:
+                        return
+
+        class Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+            block_on_close = False
+
+        self._server = Server(("127.0.0.1", 0), Handler)
+        self.host, self.port = self._server.server_address
+        self._thread = threading.Thread(target=self._server.serve_forever,
+                                        kwargs={"poll_interval": 0.02}, daemon=True)
+        self._thread.start()
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:%d/metrics" % self.port
+
+    def close(self):
+        try:
+            self._server.shutdown()
+        except Exception:
+            pass
+        try:
+            self._server.server_close()
+        except Exception:
+            pass
+        self._thread.join(timeout=2.0)
+
+
+class _TimedCollector:
+    def __init__(self):
+        self.times = []
+
+    def sample(self, now=None):
+        if now is None:
+            now = time.monotonic()
+        self.times.append(now)
+        return {
+            "cpu": {"total": 12.3, "cores": [10, 20]},
+            "mem": {"pct": 40, "level": 0, "app": 100, "wired": 50, "compressed": 25,
+                    "swap_used": 0, "swap_total": 1024},
+            "disk": {"r": 100, "w": 200, "rops": 1, "wops": 2, "free": 1000, "total": 2000},
+            "net": {"if": "en0", "rx": 10, "tx": 20, "rpk": 1, "tpk": 2},
+        }
+
+
+def _run_url(url, samples, interval, timeout, script=None, clock=None, fac=None,
+             extra_args=None):
     parser = collector.build_arg_parser()
-    args = parser.parse_args(["--url", url, "--samples", str(samples),
-                              "--interval", str(interval), "--timeout", str(timeout)])
+    argv = ["--url", url, "--samples", str(samples), "--interval", str(interval)]
+    if timeout is not None:
+        argv += ["--timeout", str(timeout)]
+    if extra_args:
+        argv += list(extra_args)
+    args = parser.parse_args(argv)
     out, err = io.StringIO(), io.StringIO()
     clock = clock if clock is not None else _FakeClock()
-    fac = fac if fac is not None else _ConnScript(script)
+    if fac is None:
+        fac = _SeqFactory({})
     code = collector.run(args, stdout=out, stderr=err, monotonic=clock.monotonic,
                          wallclock=clock.wallclock, sleep=clock.sleep,
                          connection_factory=fac, collector=_StubCollector())
     return code, out.getvalue(), err.getvalue(), fac, clock
 
 
+def _failure_lines(text):
+    return [line for line in text.splitlines() if line.startswith("POST failed seq=")]
+
+
+def _failure_by_seq(text):
+    out = {}
+    for line in _failure_lines(text):
+        match = re.match(r"POST failed seq=(\d+) status=(\S+) error=(.*)$", line)
+        if match:
+            out[int(match.group(1))] = (match.group(2), match.group(3))
+    return out
+
+
+def test_keepalive_sender(ck):
+    body = b'{"v":1,"seq":0}'
+
+    # Reuse one connection across sequential keep-alive responses.
+    clock = _FakeClock()
+    fac = _PersistentFactory([[200, 204, 200]], clock=clock)
+    sender = collector.KeepAliveSender("127.0.0.1", 8086, "/metrics", timeout=0.5,
+                                       connection_factory=fac, monotonic=clock.monotonic)
+    results = [sender.post(body)[0] for _ in range(3)]
+    ck.check("keepalive: three sequential POSTs accepted on one connection",
+             results == [{"ok": True, "status": 200, "error": None},
+                         {"ok": True, "status": 204, "error": None},
+                         {"ok": True, "status": 200, "error": None}], repr(results))
+    ck.eq("keepalive: factory opened exactly one connection", len(fac.conns), 1)
+    conn = fac.conns[0]
+    ck.eq("keepalive: three requests sent on that connection", len(conn.requests), 3)
+    ck.check("keepalive: requests carry keep-alive JSON headers",
+             all(r[0] == "POST" and r[1] == "/metrics" and r[2] == body
+                 and r[3].get("Connection") == "keep-alive"
+                 and r[3].get("Content-Type") == "application/json"
+                 and r[3].get("Content-Length") == str(len(body)) for r in conn.requests),
+             repr(conn.requests))
+    ck.check("keepalive: connection stays open across keep-alive responses",
+             not conn.closed, repr(conn.closed))
+    sender.close()
+    ck.check("keepalive: close() closes the connection", conn.closed)
+
+    # Reconnect when the response says Connection: close (will_close true).
+    fac = _PersistentFactory([[("status", 200, True)], [200]])
+    sender = collector.KeepAliveSender("127.0.0.1", 8086, "/metrics", timeout=0.5,
+                                       connection_factory=fac)
+    r0, _ = sender.post(body)
+    r1, _ = sender.post(body)
+    ck.check("keepalive close: both POSTs accepted with reconnect",
+             r0["ok"] and r1["ok"] and len(fac.conns) == 2, repr((r0, r1, len(fac.conns))))
+    ck.check("keepalive close: first connection closed, second is distinct",
+             fac.conns[0].closed and not fac.conns[1].closed
+             and len(fac.conns[1].requests) == 1,
+             repr((fac.conns[0].closed, fac.conns[1].closed)))
+    sender.close()
+
+    # Reconnect after timeout, reset, HTTP error and request-time error.
+    reconnect_cases = [
+        ("timeout", "raise_timeout"),
+        ("connection reset", "raise_conn"),
+        ("HTTPException", "raise_badstatus"),
+        ("request-time connection error", {"request_exc": OSError("connection refused")}),
+    ]
+    for label, outcome in reconnect_cases:
+        fac = _PersistentFactory([[outcome], [200]])
+        sender = collector.KeepAliveSender("127.0.0.1", 8086, "/metrics", timeout=0.5,
+                                           connection_factory=fac)
+        bad, _ = sender.post(body)
+        good, _ = sender.post(body)
+        ck.check("keepalive reconnect after %s: failure then fresh connection succeeds" % label,
+                 bad["ok"] is False and bad["status"] is None and bool(bad["error"])
+                 and good == {"ok": True, "status": 200, "error": None}
+                 and len(fac.conns) == 2 and fac.conns[0].closed,
+                 repr((bad, good, len(fac.conns))))
+        sender.close()
+
+    # A non-2xx HTTP status is a failed POST but does not force a reconnect.
+    fac = _PersistentFactory([[500, 200]])
+    sender = collector.KeepAliveSender("127.0.0.1", 8086, "/metrics", timeout=0.5,
+                                       connection_factory=fac)
+    r0, _ = sender.post(body)
+    r1, _ = sender.post(body)
+    ck.check("keepalive: HTTP 500 is a failed POST that keeps the connection open",
+             r0 == {"ok": False, "status": 500, "error": "HTTP 500"}
+             and r1["ok"] and len(fac.conns) == 1 and len(fac.conns[0].requests) == 2,
+             repr((r0, r1, len(fac.conns))))
+    sender.close()
+
+    # rtt_ms measures send-to-response, not idle time between calls.
+    clock = _FakeClock()
+    fac = _PersistentFactory([[{"status": 200, "delay": 0.25}]], clock=clock)
+    sender = collector.KeepAliveSender("127.0.0.1", 8086, "/metrics", timeout=0.5,
+                                       connection_factory=fac, monotonic=clock.monotonic)
+    clock.t += 10.0
+    result, rtt_ms = sender.post(body)
+    ck.check("keepalive: rtt_ms measures send-to-response duration",
+             result["ok"] and abs(rtt_ms - 250.0) < 1e-6, repr(rtt_ms))
+    sender.close()
+
+    # .local: IPv4-only resolution, Host header keeps hostname, re-resolve on reconnect.
+    with _FakeDNS("127.0.0.1") as dns:
+        fac = _PersistentFactory([[200, 200, ("status", 200, True)], [200]])
+        sender = collector.KeepAliveSender("board.local", 81, "/metrics", timeout=0.5,
+                                           connection_factory=fac)
+        posts = [sender.post(body)[0] for _ in range(4)]
+        ck.check("keepalive .local: all four POSTs accepted across reuse+reconnect",
+                 all(p["ok"] for p in posts) and len(fac.conns) == 2, repr(posts))
+        ck.eq("keepalive .local: resolved once for the reused connection",
+              len(dns.calls), 2)
+        ck.eq("keepalive .local: DNS queried IPv4-only each reconnect",
+              dns.calls, [("board.local", 81, socket.AF_INET),
+                          ("board.local", 81, socket.AF_INET)])
+        ck.eq("keepalive .local: connections target the IPv4 literal and port",
+              fac.calls, [("127.0.0.1", 81, 0.5), ("127.0.0.1", 81, 0.5)])
+        conn0 = fac.conns[0]
+        ck.check("keepalive .local: Host header carries host:port for port 81 on every request",
+                 len(conn0.requests) == 3
+                 and all(r[3].get("Host") == "board.local:81" for r in conn0.requests),
+                 repr(conn0.requests))
+        ck.eq("keepalive .local: Host header after reconnect too",
+              fac.conns[1].requests[0][3].get("Host"), "board.local:81")
+        sender.close()
+
+    with _FakeDNS("127.0.0.1") as dns:
+        fac = _PersistentFactory([[200]])
+        sender = collector.KeepAliveSender("board.local", 80, "/metrics",
+                                           connection_factory=fac)
+        sender.post(body)
+        ck.eq("keepalive .local: Host header is the bare hostname on port 80",
+              fac.conns[0].requests[0][3].get("Host"), "board.local")
+        sender.close()
+
+    with _FakeDNS(error=socket.gaierror(-2, "Name or service not known")) as dns:
+        fac = _PersistentFactory([[200]])
+        sender = collector.KeepAliveSender("board.local", 80, "/metrics",
+                                           connection_factory=fac)
+        r, _ = sender.post(body)
+        ck.check("keepalive .local: resolution failure -> failed POST, no connection",
+                 r["ok"] is False and r["status"] is None and "gaierror" in r["error"]
+                 and fac.conns == [], repr(r))
+        sender.close()
+
+
+def _make_pool(scripts, clock, err, state=None, attempt_log=None, workers=1, timeout=0.5):
+    lock = threading.Lock()
+    state = state if state is not None else collector.SenderState()
+    fac = _PersistentFactory(scripts, clock=clock)
+    pool = collector.SenderPool("127.0.0.1", 8086, "/metrics", timeout, state, err,
+                                lock, attempt_log=attempt_log, monotonic=clock.monotonic,
+                                connection_factory=fac, workers=workers)
+    return pool, fac, state, lock
+
+
+def test_sender_pool(ck):
+    # Failure lines, status/error formatting, and timeout reconnect.
+    clock = _FakeClock()
+    err = io.StringIO()
+    pool, fac, state, lock = _make_pool([[500, 400, "raise_timeout"], [200]], clock, err)
+    try:
+        for seq in range(4):
+            pool.submit(seq, b'{"v":1,"seq":%d}' % seq, 1000 * (seq + 1))
+            pool.drain()
+        ck.eq("pool: failed seqs report ok False, accepted seq reports True",
+              [pool.result_ok(i) for i in range(4)], [False, False, False, True])
+        ck.eq("pool: failure lines exact format, then 'board online'",
+              err.getvalue().splitlines(),
+              ["POST failed seq=0 status=500 error=HTTP 500",
+               "POST failed seq=1 status=400 error=HTTP 400",
+               "POST failed seq=2 status=none error=TimeoutError: timed out",
+               "board online"])
+        ck.eq("pool: keep-alive reused one connection until the timeout closed it",
+              len(fac.conns), 2)
+        ck.check("pool: kept connection carried three keep-alive requests",
+                 len(fac.conns[0].requests) == 3
+                 and all(r[3].get("Connection") == "keep-alive"
+                         for r in fac.conns[0].requests),
+                 repr(fac.conns[0].requests))
+    finally:
+        pool.close()
+
+    # Online/offline transitions driven by the sender clock.
+    clock = _FakeClock()
+    err = io.StringIO()
+    state = collector.SenderState()
+    pool, fac, state, lock = _make_pool([[200, 200, 500, 200]], clock, err, state=state)
+    try:
+        pool.submit(0, b'{"v":1,"seq":0}', 1000)
+        pool.drain()
+        clock.t += 1.0
+        pool.submit(1, b'{"v":1,"seq":1}', 2000)
+        pool.drain()
+        ck.eq("pool: accepted attempts log 'board online' once",
+              err.getvalue().splitlines(), ["board online"])
+        clock.t = 5004.2
+        pool.submit(2, b'{"v":1,"seq":2}', 4200)
+        pool.drain()
+        ck.eq("pool: failure line then 'board offline' after the 3000 ms window",
+              err.getvalue().splitlines(),
+              ["board online",
+               "POST failed seq=2 status=500 error=HTTP 500",
+               "board offline"])
+        clock.t += 0.5
+        pool.submit(3, b'{"v":1,"seq":3}', 4700)
+        pool.drain()
+        ck.eq("pool: recovery logs 'board online' again",
+              err.getvalue().splitlines()[-1], "board online")
+    finally:
+        pool.close()
+
+    # Attempt log record fields, compact JSON, flush per attempt.
+    class _SpyLog(io.StringIO):
+        def __init__(self):
+            super().__init__()
+            self.flushes = 0
+
+        def flush(self):
+            self.flushes += 1
+            super().flush()
+
+    clock = _FakeClock()
+    err = io.StringIO()
+    spy = _SpyLog()
+    scripts = [[{"status": 200, "delay": 0.25, "will_close": True}], [500]]
+    pool, fac, state, lock = _make_pool(scripts, clock, err, attempt_log=spy)
+    try:
+        pool.submit(0, b'{"v":1,"seq":0}', 1000)
+        pool.drain()
+        pool.submit(1, b'{"v":1,"seq":1}', 2000)
+        pool.drain()
+        lines = spy.getvalue().splitlines()
+        ck.eq("attempt-log: one line per completed POST", len(lines), 2)
+        if len(lines) == 2:
+            rec0 = json.loads(lines[0])
+            rec1 = json.loads(lines[1])
+            ck.eq("attempt-log: field order and set",
+                  list(rec0.keys()), ["seq", "emit_ms", "ok", "status", "error", "rtt_ms"])
+            ck.check("attempt-log: accepted record fields and rtt",
+                     rec0["seq"] == 0 and rec0["emit_ms"] == 1000 and rec0["ok"] is True
+                     and rec0["status"] == 200 and rec0["error"] is None
+                     and isinstance(rec0["rtt_ms"], float)
+                     and abs(rec0["rtt_ms"] - 250.0) < 1e-3, repr(rec0))
+            ck.check("attempt-log: failed record fields and rtt",
+                     rec1["seq"] == 1 and rec1["emit_ms"] == 2000 and rec1["ok"] is False
+                     and rec1["status"] == 500 and rec1["error"] == "HTTP 500"
+                     and rec1["rtt_ms"] == 0.0, repr(rec1))
+            ck.check("attempt-log: lines are compact JSON",
+                     all((": " not in line and ", " not in line) for line in lines),
+                     repr(lines))
+        ck.eq("attempt-log: flushed once per completed attempt", spy.flushes, 2)
+    finally:
+        pool.close()
+
+    # Run() with --attempt-log truncates and writes JSONL flushed lines.
+    with tempfile.TemporaryDirectory(prefix="cmm-attemptlog-") as tmp:
+        path = os.path.join(tmp, "attempts.jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("stale data from an earlier run\n")
+        fac = _SeqFactory({0: _Outcome(status=500), 1: _Outcome(status=200)})
+        code, out, err, fac, clock = _run_url(
+            "http://127.0.0.1:9/metrics", 2, 1.0, 0.5, fac=fac,
+            extra_args=["--attempt-log", path])
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read()
+        records = [json.loads(line) for line in raw.splitlines() if line]
+        ck.eq("run --attempt-log: exit 0 when last POST accepted", code, 0)
+        ck.eq("run --attempt-log: file truncated and has one line per POST",
+              len(records), 2)
+        by_seq = {rec["seq"]: rec for rec in records}
+        ck.eq("run --attempt-log: seqs 0 and 1", sorted(by_seq), [0, 1])
+        if 0 in by_seq and 1 in by_seq:
+            ck.check("run --attempt-log: emit_ms relative to loop start",
+                     by_seq[0]["emit_ms"] == 1000 and by_seq[1]["emit_ms"] == 2000,
+                     repr(records))
+            ck.check("run --attempt-log: ok/status/error per attempt",
+                     by_seq[0]["ok"] is False and by_seq[0]["status"] == 500
+                     and by_seq[0]["error"] == "HTTP 500"
+                     and by_seq[1]["ok"] is True and by_seq[1]["status"] == 200
+                     and by_seq[1]["error"] is None, repr(records))
+            ck.check("run --attempt-log: rtt_ms floats non-negative",
+                     all(isinstance(rec["rtt_ms"], float) and rec["rtt_ms"] >= 0.0
+                         for rec in records), repr(records))
+
+
+def test_timeout_and_help(ck):
+    ck.eq("DEFAULT_TIMEOUT is 1.5 s", collector.DEFAULT_TIMEOUT, 1.5)
+    parser = collector.build_arg_parser()
+    args = parser.parse_args(["--url", "http://127.0.0.1:81/metrics"])
+    ck.eq("parser: default timeout is 1.5", args.timeout, 1.5)
+    ck.eq("parser: attempt log defaults to None", args.attempt_log, None)
+    ck.eq("parser: custom --timeout parsed",
+          parser.parse_args(["--url", "http://h/m", "--timeout", "0.7"]).timeout, 0.7)
+    help_text = parser.format_help()
+    ck.check("help: mentions default 1.5 timeout",
+             "default: 1.5" in help_text, help_text[:300])
+    ck.check("help: mentions --attempt-log",
+             "--attempt-log" in help_text and "rtt_ms" in help_text)
+    ck.check("help: mentions keep-alive and port 81 persistent URL",
+             "keep-alive" in help_text and ":81/metrics" in help_text)
+
+    fac = _ConnScript([200])
+    collector.post_once("127.0.0.1", 1, "/metrics", b'{"v":1}', connection_factory=fac)
+    ck.eq("post_once: default timeout passed to connection is 1.5",
+          fac.calls[0][2], 1.5)
+
+    pfac = _PersistentFactory([[200]])
+    sender = collector.KeepAliveSender("127.0.0.1", 8086, "/metrics",
+                                       connection_factory=pfac)
+    sender.post(b'{"v":1}')
+    sender.close()
+    ck.eq("KeepAliveSender: default timeout is 1.5", pfac.calls[0][2], 1.5)
+
+    pfac = _PersistentFactory([[200]])
+    sender = collector.KeepAliveSender("127.0.0.1", 8086, "/metrics", timeout=0.7,
+                                       connection_factory=pfac)
+    sender.post(b'{"v":1}')
+    sender.close()
+    ck.eq("KeepAliveSender: custom timeout passed to connection", pfac.calls[0][2], 0.7)
+
+    fac = _SeqFactory({0: _Outcome(200)})
+    code, out, err, fac, clock = _run_url("http://127.0.0.1:9/metrics", 1, 1.0, 0.25,
+                                          fac=fac)
+    ck.eq("run: custom --timeout 0.25 passed to sender connections",
+          [call[2] for call in fac.calls], [0.25])
+    ck.eq("run: custom timeout accepted", code, 0)
+
+    fac = _SeqFactory({0: _Outcome(200)})
+    code, out, err, fac, clock = _run_url("http://127.0.0.1:9/metrics", 1, 1.0, None,
+                                          fac=fac)
+    ck.eq("run: default timeout 1.5 passed to sender connections",
+          [call[2] for call in fac.calls], [1.5])
+
+
+def test_run_samples_drain(ck):
+    # All samples are POSTed and drained before returning; exit code follows last seq.
+    fac = _SeqFactory({0: _Outcome(200), 1: _Outcome(500),
+                       2: _Outcome(200), 3: _Outcome(500)})
+    code, out, err, fac, clock = _run_url("http://127.0.0.1:9/metrics", 4, 1.0, 0.5,
+                                          fac=fac)
+    ck.eq("samples drain: exit 1 when the last seq failed", code, 1)
+    ck.eq("samples drain: all four seqs attempted before returning",
+          sorted(req[0] for req in fac.requests), [0, 1, 2, 3])
+    ck.eq("samples drain: failure lines for seq 1 and 3 only",
+          sorted(_failure_by_seq(err)), [1, 3])
+
+    fac = _SeqFactory({0: _Outcome(500), 1: _Outcome(status=200)})
+    code, out, err, fac, clock = _run_url("http://127.0.0.1:9/metrics", 2, 1.0, 0.5,
+                                          fac=fac)
+    ck.eq("samples drain: exit 0 when the last seq succeeded", code, 0)
+    ck.eq("samples drain: all seqs attempted", sorted(req[0] for req in fac.requests),
+          [0, 1])
+
+    # A slow final attempt delays return until its result is known.
+    fac = _SeqFactory({0: _Outcome(200), 1: _Outcome(200, delay=0.2)})
+    started = time.monotonic()
+    code, out, err, fac, clock = _run_url("http://127.0.0.1:9/metrics", 2, 0.05, 0.5,
+                                          fac=fac)
+    elapsed = time.monotonic() - started
+    ck.eq("samples drain: slow last attempt returns exit 0", code, 0)
+    ck.check("samples drain: waited for the slow last attempt before returning",
+             elapsed >= 0.17, "elapsed=%.3f" % elapsed)
+    ck.eq("samples drain: slow attempt recorded as accepted",
+          [pool_line for pool_line in _failure_lines(err)], [])
+
+
 def test_run_loop(ck):
-    # all POSTs fail: loop continues, seq increments, fresh connection per attempt, exit 1
+    # all POSTs fail: loop continues, seq increments, exit 1
+    fac = _SeqFactory({
+        0: _Outcome(request_exc=OSError("connection refused")),
+        1: _Outcome(status=500),
+        2: _Outcome(status=400),
+    })
     code, out, err, fac, clock = _run_url("http://127.0.0.1:9/metrics", 3, 1.0, 0.5,
-                                          ["raise_connect", 500, 400])
+                                          fac=fac)
     ck.eq("run(url): exit 1 when the last POST failed", code, 1)
     ck.eq("run(url): stdout stays empty in url mode", out, "")
-    ck.eq("run(url): one connection per attempted POST (loop never stops)", len(fac.conns), 3)
-    ck.check("run(url): each attempt uses a fresh connection object",
-             len({id(c) for c in fac.conns}) == 3)
-    bodies = [c.requests[0][2] for c in fac.conns if c.requests]
-    seqs = [json.loads(b)["seq"] for b in bodies]
-    ck.eq("run(url): seq increments for every attempted POST (0,1,2)", seqs, [0, 1, 2])
+    ck.eq("run(url): seq increments for every attempted POST (0,1,2)",
+          sorted(req[0] for req in fac.requests), [0, 1, 2])
+    bodies = [req[3] for req in fac.requests]
     ck.check("run(url): every body strict-valid and <= 1024 bytes",
              len(bodies) == 3 and all(len(b) <= 1024 and FS.validate_strict_payload(b) == []
                                       for b in bodies))
-    lines = err.splitlines()
-    ck.eq("run(url): three POST failed stderr lines",
-          sum(1 for l in lines if l.startswith("POST failed seq=")), 3)
+    ck.check("run(url): no 'board online' when never accepted", "board online" not in err,
+             repr(err))
+    failed = _failure_by_seq(err)
+    ck.eq("run(url): three POST failed stderr lines", len(failed), 3)
     ck.check("run(url): failure lines carry seq/status/error",
-             len(lines) == 3
-             and lines[0].startswith("POST failed seq=0 status=none error=")
-             and lines[1] == "POST failed seq=1 status=500 error=HTTP 500"
-             and lines[2] == "POST failed seq=2 status=400 error=HTTP 400",
-             repr(lines))
-    ck.check("run(url): no 'board online' when never accepted", "board online" not in err, repr(err))
+             failed.get(0, (None, None))[0] == "none"
+             and failed[0][1].startswith("OSError:")
+             and failed.get(1) == ("500", "HTTP 500")
+             and failed.get(2) == ("400", "HTTP 400"), repr(failed))
+    ck.eq("run(url): only failure lines on stderr (no transitions)", len(err.splitlines()), 3)
     ck.check("run(url): loop ticked once per interval",
              len(clock.sleeps) == 3 and all(abs(d - 1.0) < 1e-6 for d in clock.sleeps),
              repr(clock.sleeps))
 
-    # fail, fail, recover: retries next tick, logs 'board online', exit 0
-    code, out, err, fac, clock = _run_url("http://127.0.0.1:9/metrics", 3, 1.0, 0.5, [500, 200, 204])
+    # fail, fail, recover: next tick sends the next seq, logs 'board online', exit 0
+    fac = _SeqFactory({0: _Outcome(status=500), 1: _Outcome(status=500),
+                       2: _Outcome(status=204)})
+    code, out, err, fac, clock = _run_url("http://127.0.0.1:9/metrics", 3, 1.0, 0.5,
+                                          fac=fac)
     ck.eq("run(url): exit 0 when the last POST succeeded after earlier failures", code, 0)
     ck.eq("run(url): seq still 0,1,2 across failures and recovery",
-          [json.loads(c.requests[0][2])["seq"] for c in fac.conns], [0, 1, 2])
-    lines = err.splitlines()
-    ck.check("run(url): failure logged first, then 'board online' once",
-             lines == ["POST failed seq=0 status=500 error=HTTP 500", "board online"], repr(lines))
+          sorted(req[0] for req in fac.requests), [0, 1, 2])
+    failed = _failure_by_seq(err)
+    ck.check("run(url): failure lines for seq 0 and 1 only (no retries)",
+             sorted(failed) == [0, 1] and failed[1] == ("500", "HTTP 500"), repr(failed))
+    ck.eq("run(url): 'board online' logged once after recovery",
+          err.splitlines().count("board online"), 1)
 
-    # accepted, then a 4 s gap: offline logged at the next tick, exit 1
-    code, out, err, fac, clock = _run_url("http://127.0.0.1:9/metrics", 2, 4.0, 0.5, [200, 500])
-    ck.eq("run(url): exit 1 when last POST failed after an online period", code, 1)
-    lines = err.splitlines()
-    ck.check("run(url): 'board online', 'board offline', then the failure line",
-             lines == ["board online", "board offline",
-                       "POST failed seq=1 status=500 error=HTTP 500"], repr(lines))
-
-    # Regression: a failed POST takes timeout-scale time, so the 3000 ms offline
-    # boundary falls inside it. The pre-POST observe sees online (~1 s after the
-    # accepted POST), the post-POST observe (~3.2 s after) sees offline: that
-    # transition must still be logged once, and recovery logs 'board online' once.
-    clock = _FakeClock()
-    fac = _SlowFailScript([200, "raise_timeout", 200], clock, 2.2)
-    code, out, err, fac, clock = _run_url("http://127.0.0.1:9/metrics", 3, 1.0, 0.5,
-                                          [], clock=clock, fac=fac)
-    ck.eq("run(url offline across POST): exit 0 when the last POST recovered", code, 0)
-    lines = err.splitlines()
-    transitions = [l for l in lines if l in ("board online", "board offline")]
-    ck.eq("run(url offline across POST): offline logged once, online on recovery",
-          transitions, ["board online", "board offline", "board online"])
-    ck.eq("run(url offline across POST): exactly one 'board offline' line",
-          lines.count("board offline"), 1)
-    ck.check("run(url offline across POST): failure line precedes 'board offline'",
-             len(lines) == 4
-             and lines[1].startswith("POST failed seq=1 status=none error=")
-             and lines[2] == "board offline", repr(lines))
-
-    # The pre-POST observe already catches the offline boundary: the post-POST
-    # observe must not log a duplicate 'board offline'.
-    clock = _FakeClock()
-    fac = _SlowFailScript([200, 500, 500], clock, 0.5)
-    code, out, err, fac, clock = _run_url("http://127.0.0.1:9/metrics", 3, 4.0, 0.5,
-                                          [], clock=clock, fac=fac)
-    ck.eq("run(url offline pre-POST): exit 1 when the last POST failed", code, 1)
-    lines = err.splitlines()
-    ck.eq("run(url offline pre-POST): exactly one 'board offline' line",
-          lines.count("board offline"), 1)
-    ck.check("run(url offline pre-POST): online, offline, then two failure lines",
-             lines == ["board online", "board offline",
-                       "POST failed seq=1 status=500 error=HTTP 500",
-                       "POST failed seq=2 status=500 error=HTTP 500"], repr(lines))
+    # accepted then failed: exit 1, online logged once
+    fac = _SeqFactory({0: _Outcome(status=200), 1: _Outcome(status=500)})
+    code, out, err, fac, clock = _run_url("http://127.0.0.1:9/metrics", 2, 1.0, 0.5,
+                                          fac=fac)
+    ck.eq("run(url): exit 1 when the last POST failed after an accepted POST", code, 1)
+    ck.eq("run(url): failure line for seq 1 only", sorted(_failure_by_seq(err)), [1])
+    ck.eq("run(url): 'board online' logged once",
+          err.splitlines().count("board online"), 1)
 
     # --print mode through run(): no network, exit 0
     parser = collector.build_arg_parser()
@@ -1045,6 +1682,211 @@ def test_run_loop(ck):
         except ValueError:
             raised = True
         ck.check("parse_url: %r rejected" % bad, raised)
+
+
+def test_run_cadence(ck):
+    """Fixed 1 Hz-style tick cadence while slow POSTs run on two connections."""
+    def handler(record):
+        if record["seq"] in (0, 1):
+            return 200, '{"ok":true}', 0.7, False
+        return 200, '{"ok":true}', 0.0, False
+
+    server = _HTTPServer(handler)
+    try:
+        with tempfile.TemporaryDirectory(prefix="cmm-cadence-") as tmp:
+            log_path = os.path.join(tmp, "attempts.jsonl")
+            timed = _TimedCollector()
+            out, err = io.StringIO(), io.StringIO()
+            parser = collector.build_arg_parser()
+            args = parser.parse_args(["--url", server.url, "--samples", "5",
+                                      "--interval", "0.15", "--timeout", "1.5",
+                                      "--attempt-log", log_path])
+            code = collector.run(args, stdout=out, stderr=err, collector=timed)
+            with open(log_path, encoding="utf-8") as fh:
+                log_lines = fh.read().splitlines()
+        requests = sorted(server.requests, key=lambda r: r["seq"] if r["seq"] is not None else -1)
+    finally:
+        server.close()
+
+    ck.eq("cadence: exit 0 with all accepted", code, 0)
+    ck.eq("cadence: stdout empty", out.getvalue(), "")
+    ck.eq("cadence: all five seqs attempted in order",
+          [r["seq"] for r in requests], [0, 1, 2, 3, 4])
+    ck.check("cadence: requests use keep-alive JSON headers",
+             all(r["headers"].get("connection") == "keep-alive"
+                 and r["headers"].get("content-type") == "application/json"
+                 and r["path"] == "/metrics" for r in requests),
+             repr(requests and requests[0]))
+    gaps = [timed.times[i + 1] - timed.times[i] for i in range(len(timed.times) - 1)]
+    ck.check("cadence: five emitted ticks plus baseline sampled",
+             len(timed.times) == 6, repr(len(timed.times)))
+    ck.check("cadence: emission gaps stay near the interval (not the 0.7 s POST)",
+             len(gaps) == 5 and all(0.08 <= gap <= 0.45 for gap in gaps),
+             repr(gaps))
+    by_seq = {r["seq"]: r for r in requests}
+    ck.check("cadence: second seq reached the board before the first slow response",
+             by_seq[1]["arrived"] < by_seq[0]["responded"],
+             "arrived1=%r responded0=%r" % (by_seq[1]["arrived"], by_seq[0]["responded"]))
+    ck.eq("cadence: exactly two persistent worker connections used",
+          len({r["conn_id"] for r in requests}), 2)
+    ck.eq("cadence: stderr only the one 'board online' line",
+          err.getvalue().splitlines(), ["board online"])
+
+    records = [json.loads(line) for line in log_lines if line]
+    recs = {rec["seq"]: rec for rec in records}
+    ck.eq("cadence: attempt-log has every seq", sorted(recs), [0, 1, 2, 3, 4])
+    if len(recs) == 5:
+        ck.check("cadence: emit_ms tracks the tick schedule",
+                 all(abs(recs[k]["emit_ms"] - 150 * (k + 1)) < 120 for k in range(5)),
+                 repr([recs[k]["emit_ms"] for k in range(5)]))
+        ck.check("cadence: slow POST rtt measured send-to-response",
+                 recs[0]["rtt_ms"] >= 650.0 and recs[1]["rtt_ms"] >= 650.0,
+                 repr((recs[0]["rtt_ms"], recs[1]["rtt_ms"])))
+        ck.check("cadence: queued seq2 rtt excludes queue wait",
+                 recs[2]["emit_ms"] >= 400 and recs[2]["rtt_ms"] < 150.0,
+                 repr(recs[2]))
+        ck.check("cadence: attempt-log fields complete and compact",
+                 all(list(rec.keys()) == ["seq", "emit_ms", "ok", "status", "error", "rtt_ms"]
+                     and rec["ok"] is True and rec["status"] == 200 and rec["error"] is None
+                     for rec in records)
+                 and all((": " not in line and ", " not in line) for line in log_lines),
+                 repr(records))
+
+
+def test_run_loopback_timeouts(ck):
+    """Success/failure/timeout accounting with async workers on loopback."""
+    def handler(record):
+        seq = record["seq"]
+        if seq == 0:
+            return 200, '{"ok":true}', 0.6, False
+        if seq == 2:
+            return 500, '{"ok":false}', 0.0, False
+        return 200, '{"ok":true}', 0.0, False
+
+    server = _HTTPServer(handler)
+    try:
+        out, err = io.StringIO(), io.StringIO()
+        parser = collector.build_arg_parser()
+        args = parser.parse_args(["--url", server.url, "--samples", "4",
+                                  "--interval", "0.12", "--timeout", "0.15"])
+        code = collector.run(args, stdout=out, stderr=err, collector=_StubCollector())
+        requests = sorted(server.requests,
+                          key=lambda r: r["seq"] if r["seq"] is not None else -1)
+    finally:
+        server.close()
+
+    ck.eq("loopback timeout: exit 0 when last seq accepted", code, 0)
+    ck.eq("loopback timeout: stdout empty", out.getvalue(), "")
+    ck.eq("loopback timeout: all four seqs attempted",
+          [r["seq"] for r in requests], [0, 1, 2, 3])
+    failed = _failure_by_seq(err.getvalue())
+    ck.check("loopback timeout: seq0 timed out with status none",
+             failed.get(0) is not None and failed[0][0] == "none"
+             and ("timeout" in failed[0][1].lower() or "timed out" in failed[0][1].lower()),
+             repr(failed))
+    ck.check("loopback timeout: seq2 failed with HTTP 500",
+             failed.get(2) == ("500", "HTTP 500"), repr(failed))
+    ck.eq("loopback timeout: only seq0 and seq2 failed", sorted(failed), [0, 2])
+    ck.eq("loopback timeout: board online once",
+          err.getvalue().splitlines().count("board online"), 1)
+
+
+def test_run_close_fallback(ck):
+    """Old receivers that close after every response still get every sample."""
+    def close_handler(record):
+        return 200, '{"ok":true}', 0.0, True
+
+    # Explicit Connection: close response header.
+    server = _HTTPServer(close_handler)
+    try:
+        out, err = io.StringIO(), io.StringIO()
+        parser = collector.build_arg_parser()
+        args = parser.parse_args(["--url", server.url, "--samples", "3",
+                                  "--interval", "0.1", "--timeout", "1.0"])
+        code = collector.run(args, stdout=out, stderr=err, collector=_StubCollector())
+        requests = list(server.requests)
+        conns = {r["conn_id"] for r in requests}
+    finally:
+        server.close()
+    ck.eq("close fallback: exit 0 with Connection: close responses", code, 0)
+    ck.eq("close fallback: all three seqs accepted",
+          sorted(r["seq"] for r in requests), [0, 1, 2])
+    ck.eq("close fallback: reconnected for each response", len(conns), 3)
+    ck.eq("close fallback: no failure lines", _failure_lines(err.getvalue()), [])
+    ck.eq("close fallback: board online once",
+          err.getvalue().splitlines(), ["board online"])
+
+    # Silent close: HTTP/1.1 keep-alive headers but the socket closes anyway.
+    server = _HTTPServer(close_handler, send_close_header=False)
+    try:
+        out, err = io.StringIO(), io.StringIO()
+        args = parser.parse_args(["--url", server.url, "--samples", "3",
+                                  "--interval", "0.15", "--timeout", "1.0"])
+        code = collector.run(args, stdout=out, stderr=err, collector=_StubCollector())
+        requests = list(server.requests)
+        conns = {r["conn_id"] for r in requests}
+    finally:
+        server.close()
+    ck.eq("silent close: exit 0 with no failed POST", code, 0)
+    ck.eq("silent close: all three seqs accepted",
+          sorted(r["seq"] for r in requests), [0, 1, 2])
+    ck.eq("silent close: stale socket detected and reconnected each time", len(conns), 3)
+    ck.eq("silent close: no failure lines", _failure_lines(err.getvalue()), [])
+    ck.eq("silent close: board online once",
+          err.getvalue().splitlines(), ["board online"])
+
+
+def test_run_offline_at_ticks(ck):
+    """Offline is detected at a tick even when no POST response arrives."""
+    old_offline = collector.OFFLINE_MS
+    collector.OFFLINE_MS = 250
+    release = threading.Event()
+    outcomes = {0: _Outcome(status=200)}
+    for seq in range(1, 15):
+        outcomes[seq] = _Outcome(status=500, wait=release)
+    fac = _SeqFactory(outcomes)
+    parser = collector.build_arg_parser()
+    args = parser.parse_args(["--url", "http://127.0.0.1:9/metrics",
+                              "--samples", "15", "--interval", "0.04",
+                              "--timeout", "1.0"])
+    out, err = _LockedStream(), _LockedStream()
+    holder = {}
+
+    def target():
+        holder["code"] = collector.run(args, stdout=out, stderr=err,
+                                       collector=_StubCollector(),
+                                       connection_factory=fac)
+
+    thread = threading.Thread(target=target, daemon=True)
+    try:
+        thread.start()
+        deadline = time.monotonic() + 4.0
+        saw_offline = False
+        while time.monotonic() < deadline:
+            if "board offline" in err.getvalue():
+                saw_offline = True
+                break
+            if not thread.is_alive():
+                break
+            time.sleep(0.005)
+        with fac.lock:
+            completed_at_offline = list(fac.completed)
+        ck.check("run offline: 'board offline' logged at a tick with no POST response",
+                 saw_offline, err.getvalue())
+        ck.eq("run offline: only the first accepted attempt completed before offline",
+              completed_at_offline, [0])
+    finally:
+        release.set()
+        thread.join(timeout=5.0)
+        collector.OFFLINE_MS = old_offline
+
+    ck.check("run offline: run returned after release", "code" in holder)
+    if "code" in holder:
+        ck.eq("run offline: exit 1 when the last seq failed", holder["code"], 1)
+    text = err.getvalue()
+    ck.check("run offline: 'board online' then 'board offline' transition",
+             "board online" in text and "board offline" in text, text)
+    ck.eq("run offline: stdout empty", out.getvalue(), "")
 
 
 # ---------------------------------------------------------------------------
@@ -1375,7 +2217,15 @@ SECTIONS = (
     ("post_once", test_post_once),
     ("post_once .local IPv4 path", test_post_local_ipv4),
     ("SenderState", test_sender_state),
+    ("keep-alive sender", test_keepalive_sender),
+    ("sender pool logging/attempt log", test_sender_pool),
+    ("timeout default and help", test_timeout_and_help),
     ("run loop with injected fakes", test_run_loop),
+    ("run samples drain and exit code", test_run_samples_drain),
+    ("run cadence decoupling (loopback)", test_run_cadence),
+    ("run loopback timeouts", test_run_loopback_timeouts),
+    ("run close fallback (loopback)", test_run_close_fallback),
+    ("run offline at ticks", test_run_offline_at_ticks),
     ("CLI --print schema", test_cli_print_schema),
     ("CLI broken pipe", test_cli_broken_pipe),
     ("live default route", test_live_default_route),

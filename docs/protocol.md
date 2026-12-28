@@ -5,7 +5,10 @@ Normative contract between the host sender (macOS) and the display board
 
 ## Transport
 
-- One HTTP `POST` per sample to `http://<board>/metrics` (port 80).
+- One HTTP `POST` per sample to `http://<board>/metrics` (port 80), or to the
+  persistent HTTP/1.1 endpoint `http://<board>:81/metrics` described below.
+- Port 80 `/metrics` behaviour is unchanged: `Connection: close` is allowed
+  and all existing endpoints and responses keep their meaning.
 - Header `Content-Type: application/json` (the board does not require an exact
   match, but the sender always sends it).
 - Body: **compact JSON** (`separators` are `,` and `:`), UTF-8, one JSON
@@ -23,6 +26,41 @@ Normative contract between the host sender (macOS) and the display board
 
 Sender treats any `2xx` status as accepted; any non-`2xx` status, timeout or
 connection error is a failed POST.
+
+### Persistent endpoint (port 81)
+
+`POST /metrics` on port 81 is an optional persistent transport. It accepts the
+same JSON body, enforces the same 1024-byte limit and returns the same status
+codes and JSON bodies as port 80.
+
+- Request carries `Content-Length`; body is at most 1024 bytes.
+- Response carries `Content-Length` and `Connection: keep-alive`. Requests on
+  one connection are sequential (one response completes before the next
+  request on that connection); no pipelining.
+- Idle connections are closed by the board after 10 s.
+- The board serves up to 4 simultaneous clients on port 81.
+- A sender may keep up to 2 persistent connections (one per sender worker).
+- The board may still send `Connection: close` or close a connection at any
+  time; senders reconnect transparently. Receivers that only close after each
+  response (`Connection: close` on port 80) remain compatible.
+
+### Sender behaviour
+
+- Default POST timeout is 1.5 s; the timeout applies to each POST.
+- Sampling runs on a fixed 1 Hz monotonic tick independent of POST latency:
+  each tick samples and queues one POST, and a slow or timed-out POST never
+  delays the next tick. With `--samples N` the sender waits for all N
+  attempts before returning; the exit status is 0 only if the last attempted
+  POST (`seq` N-1) was accepted.
+- POSTs run asynchronously on up to 2 persistent HTTP/1.1 keep-alive
+  connections (`Connection: keep-alive`), each sending sequential requests
+  and reusing the connection across responses.
+- On server close, timeout or any error the connection is closed and
+  reopened on the next POST. `.local` names are resolved IPv4-only and
+  re-resolved on reconnect, while the `Host` header keeps the hostname.
+- Failed POSTs are not retried; the next tick sends the next `seq`.
+- The persistent URL is `http://HOST:81/metrics`; `http://HOST/metrics` on
+  port 80 still works unchanged.
 
 ## Top-level object
 

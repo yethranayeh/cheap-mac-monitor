@@ -67,7 +67,7 @@ Other CYD variants may need different `config/TFT_eSPI/User_Setup.h` settings. B
 On the Mac:
 
 ```sh
-python3 host/collector.py --url http://crd.local/metrics
+python3 host/collector.py --url http://cheap-mac-monitor.local:81/metrics
 ```
 
 It sends one JSON sample per second over your local network. Without `--url` or with `--print` it prints the samples instead. `--help` lists the options. See [`docs/protocol.md`](docs/protocol.md) for the wire contract.

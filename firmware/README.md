@@ -84,15 +84,13 @@ At boot the board uses the first network it finds among:
 
 1. Preferences namespace `cmm`, keys `wifi_ssid` and `wifi_pass` (saved by
    Improv over serial)
-2. Preferences namespace `crd`, keys `wifi_ssid` and `wifi_pass` (saved by
-   older firmware)
-3. `WIFI_SSID` and `WIFI_PASSWORD` from `secrets.h` (optional; copy
+2. `WIFI_SSID` and `WIFI_PASSWORD` from `secrets.h` (optional; copy
    `secrets.h.example` to `secrets.h` in the sketch folder)
-4. nothing: the screen and HTTP server still run, and Improv can provision a
+3. nothing: the screen and HTTP server still run, and Improv can provision a
    network over USB.
 
 A join at boot waits up to 12 s. While offline with credentials the board
-retries every 20 s. Once connected it answers on port 80 as `crd.local`
+retries every 20 s. Once connected it answers on port 80 as `cheap-mac-monitor.local`
 (mDNS `_http._tcp`). SSID and password are never printed on Serial.
 
 Improv Wi-Fi runs over the same USB serial port at 115200 baud: a network sent
@@ -101,7 +99,7 @@ the board restarts; if the join fails, the previous network is restored.
 
 ## HTTP reference
 
-Port 80. Use `http://crd.local/` while on Wi-Fi. JSON replies unless noted.
+Port 80. Use `http://cheap-mac-monitor.local/` while on Wi-Fi. JSON replies unless noted.
 
 | Method | Path | Description |
 | --- | --- | --- |
@@ -114,6 +112,34 @@ Port 80. Use `http://crd.local/` while on Wi-Fi. JSON replies unless noted.
 | POST | `/api/settings` | Form or query parameter `theme=dark` or `theme=light`; persisted and applied, replies with the settings JSON. Any other `theme` value returns 400 and the text `theme is dark or light`; missing or unknown parameters are ignored. |
 
 Unknown paths return 404.
+
+### Port 81 keep-alive `/metrics`
+
+A second listener on port 81 serves only `POST /metrics` over persistent
+connections, so the host can send one sample per second on the same TCP
+connection instead of opening a new connection for every sample. Port 80 and
+all endpoints above are unchanged.
+
+- Same v1 wire contract, parsing, 1024-byte body limit, statuses and bodies as
+  port 80: 200 `{"ok":true}`, 400 `{"ok":false,"err":"..."}`, 413
+  `{"ok":false,"err":"body too large"}`. Accepted and rejected requests update
+  the same store, `lastRaw`, counters and last-seen time as port 80.
+- HTTP/1.1 keep-alive: sequential requests on one connection, one request in
+  flight (no pipelining). Replies include `Content-Type: application/json`,
+  `Content-Length` and `Connection: keep-alive`, or `Connection: close` when
+  the request sent `Connection: close`, for HTTP/1.0, and on errors. An idle
+  connection is closed after 10 s.
+- Up to 4 simultaneous clients; connections beyond that are closed
+  immediately.
+- A `POST /metrics` whose `Content-Length` is over 1024 gets 413 and the
+  connection closes. Malformed framing (including chunked transfer encoding,
+  bad or duplicate `Content-Length`, oversized headers) gets 400 text
+  `bad request` and closes. Any other method or path, including GET
+  `/metrics`, gets 404 text `not found` and closes. Bytes pipelined past one
+  request close the connection after that request's reply.
+- Accept, receive and send are non-blocking and the listener is serviced from
+  the main loop on every iteration, including during a `/screen.bmp` stream.
+  The listener stays bound across Wi-Fi reconnects and is reopened if lost.
 
 Receiver state details:
 
@@ -323,12 +349,12 @@ Positions are inside the card content box (see Layout).
 ```sh
 curl -i -X POST --data-binary \
   '{"v":1,"seq":0,"cpu":{"total":10.3,"cores":[5]},"mem":{"pct":40,"level":0},"disk":{"r":1234567,"w":2345678},"net":{"if":"en0","rx":123456,"tx":234567}}' \
-  http://crd.local/metrics
-curl http://crd.local/debug
+  http://cheap-mac-monitor.local/metrics
+curl http://cheap-mac-monitor.local/debug
 ```
 
 `tools/fake_sender.py` can send contract scenarios to a board
-(`--url http://crd.local/metrics`) or run a mock receiver on `127.0.0.1`; see
+(`--url http://cheap-mac-monitor.local/metrics`) or run a mock receiver on `127.0.0.1`; see
 `docs/protocol.md`.
 
 When testing on the board, the UI refresh is gated at 250 ms, so wait about

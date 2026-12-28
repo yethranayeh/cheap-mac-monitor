@@ -14,13 +14,17 @@
 //   GET  /api/settings  {"theme":"dark"|"light"}
 //   POST /api/settings  theme=dark|light (form or query)
 //
+// Port 81 is a separate non-blocking HTTP/1.1 keep-alive listener that serves
+// only POST /metrics, with the same statuses, bodies and 1024-byte body limit
+// as port 80. It handles sequential requests on persistent connections (up to
+// 4 clients, 10 s idle timeout); port 80 and its endpoints above are unchanged.
+//
 // Wi-Fi credentials are read from the first of:
 //   1. preferences namespace "cmm", keys wifi_ssid and wifi_pass (saved by Improv)
-//   2. preferences namespace "crd", keys wifi_ssid and wifi_pass (older firmware)
-//   3. WIFI_SSID and WIFI_PASSWORD from an optional secrets.h next to this file
-//   4. none: the screen and HTTP server still run, and Improv over serial can
+//   2. WIFI_SSID and WIFI_PASSWORD from an optional secrets.h next to this file
+//   3. none: the screen and HTTP server still run, and Improv over serial can
 //      provide a network.
-// The board answers as crd.local. A saved network is never printed on Serial.
+// The board answers as cheap-mac-monitor.local. A saved network is never printed on Serial.
 
 #include <WiFi.h>
 #include <lwip/sockets.h>  // send(MSG_DONTWAIT) for the non-blocking /screen.bmp stream
@@ -39,12 +43,11 @@
 #include "improv_serial.h"
 #include "metrics.h"
 
-#define HOSTNAME "crd"
+#define HOSTNAME "cheap-mac-monitor"
 #define FIRMWARE_NAME "cheap-mac-monitor"
 #define FIRMWARE_VERSION "0.1.0"
 
 #define SETTINGS_NS "cmm"
-#define LEGACY_NS "crd"
 #define KEY_WIFI_SSID "wifi_ssid"
 #define KEY_WIFI_PASS "wifi_pass"
 #define KEY_THEME "theme"
@@ -131,6 +134,29 @@ static volatile bool pendingTheme = false;
 static volatile bool uiDirty = true;
 static char lastTap[40] = "none";
 static char lastAction[40] = "boot";
+
+// Port 81 keep-alive listener state. The types live here so the prototypes
+// the Arduino build generates near the top of the file can see KaClient.
+#define KA_PORT 81
+#define KA_MAX_CLIENTS 4
+#define KA_HDR_MAX 1024  // request header limit; the buffer is reused for the body
+#define KA_RESP_MAX 320
+#define KA_IDLE_MS 10000
+
+enum KaState : uint8_t { KA_FREE = 0, KA_HEADER, KA_BODY, KA_SEND };
+
+struct KaClient {
+  int fd;  // -1 when the slot is free
+  uint8_t state;
+  bool keepAlive;  // keep the connection after the current response
+  uint32_t lastActive;
+  uint16_t len;      // bytes in buf (header, then body)
+  uint16_t bodyLen;  // expected body length in KA_BODY
+  uint16_t respLen;
+  uint16_t respSent;
+  char buf[KA_HDR_MAX];
+  char resp[KA_RESP_MAX];
+};
 
 // Zinc base with blue accent, dark and light; built once in setup().
 static lv_theme_shadcn_palette_t palDark;
@@ -1685,38 +1711,438 @@ static void handleMetricsRaw(void) {
   // RAW_END and RAW_ABORTED need no action here.
 }
 
-static void sendMetricsError(cmm::ParseResult r) {
-  char body[160];
-  snprintf(body, sizeof body, "{\"ok\":false,\"err\":\"%s\"}", cmm::parse_result_error(r));
-  server.send(cmm::parse_result_status(r), "application/json", body);
-}
-
-static void handleMetrics(void) {
-  if (bodyOverflow) {
+// Shared by port 80 (WebServer) and port 81 (keep-alive listener): validates
+// and stores one metrics body, updates lastRaw and the counters, writes the
+// JSON reply into resp (at least 160 bytes) and returns the HTTP status.
+static int processMetricsBody(const char *body, size_t len, bool overflow, char *resp,
+                              size_t respCap) {
+  if (overflow) {
     store.note_reject(cmm::ParseResult::BodyTooLarge);
-    bodyLen = 0;
-    bodyOverflow = false;
-    server.send(413, "application/json", "{\"ok\":false,\"err\":\"body too large\"}");
-    return;
+    snprintf(resp, respCap, "{\"ok\":false,\"err\":\"%s\"}",
+             cmm::parse_result_error(cmm::ParseResult::BodyTooLarge));
+    return 413;
   }
 
   cmm::MetricsSample sample;
-  cmm::ParseResult r = cmm::parse_metrics(bodyBuf, bodyLen, sample);
+  cmm::ParseResult r = cmm::parse_metrics(body, len, sample);
   if (r == cmm::ParseResult::Ok) {
     store.accept(millis(), sample);
-    memcpy(lastRaw, bodyBuf, bodyLen);
-    lastRaw[bodyLen] = '\0';
-    lastRawLen = bodyLen;
+    memcpy(lastRaw, body, len);
+    lastRaw[len] = '\0';
+    lastRawLen = len;
     lastRawValid = true;
-    bodyLen = 0;
-    bodyOverflow = false;
-    server.send(200, "application/json", "{\"ok\":true}");
-    return;
+    snprintf(resp, respCap, "{\"ok\":true}");
+    return 200;
   }
   store.note_reject(r);
+  snprintf(resp, respCap, "{\"ok\":false,\"err\":\"%s\"}", cmm::parse_result_error(r));
+  return cmm::parse_result_status(r);
+}
+
+static void handleMetrics(void) {
+  char resp[160];
+  int status = processMetricsBody(bodyBuf, bodyLen, bodyOverflow, resp, sizeof resp);
   bodyLen = 0;
   bodyOverflow = false;
-  sendMetricsError(r);
+  server.send(status, "application/json", resp);
+}
+
+// ---------------------------------------------------------------- port 81 keep-alive
+// Non-blocking HTTP/1.1 listener serving only POST /metrics, so the collector
+// can reuse one TCP connection at 1 Hz instead of opening a new one per sample.
+// Up to 4 clients, one request in flight per connection (no pipelining); idle
+// connections are closed after 10 s. HTTP/1.1 connections persist unless the
+// request asks for close; HTTP/1.0, framing errors, oversize bodies, other
+// paths and non-POST requests close after the reply. Requests other than POST
+// /metrics get 404 text "not found"; malformed framing gets 400 text "bad
+// request". Port 80 above is unchanged.
+static KaClient *kaClients = NULL;  // 4 fixed slots, allocated once in kaInit()
+static int kaListenFd = -1;
+static uint32_t kaNextOpenTry = 0;
+
+static void kaClose(KaClient &c) {
+  if (c.fd >= 0) lwip_close(c.fd);
+  c.fd = -1;
+  c.state = KA_FREE;
+  c.keepAlive = false;
+  c.len = 0;
+  c.bodyLen = 0;
+  c.respLen = 0;
+  c.respSent = 0;
+}
+
+// Builds one complete HTTP response in c.resp and moves to KA_SEND.
+static void kaRespond(KaClient &c, int status, const char *reason, const char *contentType,
+                      const char *body, bool keepAlive) {
+  c.keepAlive = keepAlive;
+  int n = snprintf(c.resp, sizeof c.resp,
+                   "HTTP/1.1 %d %s\r\n"
+                   "Content-Type: %s\r\n"
+                   "Content-Length: %u\r\n"
+                   "Connection: %s\r\n"
+                   "\r\n"
+                   "%s",
+                   status, reason, contentType, (unsigned)strlen(body),
+                   keepAlive ? "keep-alive" : "close", body);
+  if (n < 0) n = 0;
+  if ((size_t)n >= sizeof c.resp) n = (int)sizeof c.resp - 1;
+  c.respLen = (uint16_t)n;
+  c.respSent = 0;
+  c.state = KA_SEND;
+}
+
+static bool kaCaseEq(const char *a, const char *b) {
+  while (*a && *b) {
+    char x = *a++;
+    char y = *b++;
+    if (x >= 'A' && x <= 'Z') x = (char)(x - 'A' + 'a');
+    if (y >= 'A' && y <= 'Z') y = (char)(y - 'A' + 'a');
+    if (x != y) return false;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
+// Whether a comma-separated header value contains a token, case-insensitive.
+static bool kaHasToken(const char *val, const char *tok) {
+  size_t tl = strlen(tok);
+  const char *p = val;
+  while (*p) {
+    while (*p == ' ' || *p == '\t' || *p == ',') p++;
+    const char *s = p;
+    while (*p && *p != ',') p++;
+    size_t n = (size_t)(p - s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
+    if (n == tl) {
+      bool same = true;
+      for (size_t i = 0; i < n; i++) {
+        char x = s[i];
+        char y = tok[i];
+        if (x >= 'A' && x <= 'Z') x = (char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = (char)(y - 'A' + 'a');
+        if (x != y) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return true;
+    }
+  }
+  return false;
+}
+
+// Parses a Content-Length value. Returns false for non-digit input; values
+// above the body limit saturate at kMaxBody + 1 so they are rejected as 413.
+static bool kaParseLen(const char *s, size_t *out) {
+  if (*s == '\0') return false;
+  size_t v = 0;
+  for (; *s; s++) {
+    if (*s < '0' || *s > '9') return false;
+    if (v <= cmm::kMaxBody) {
+      v = v * 10 + (size_t)(*s - '0');
+      if (v > cmm::kMaxBody) v = cmm::kMaxBody + 1;
+    }
+  }
+  *out = v;
+  return true;
+}
+
+static void kaBadRequest(KaClient &c, int status) {
+  if (status == 413) {
+    char json[160];
+    processMetricsBody("", 0, true, json, sizeof json);
+    kaRespond(c, 413, "Payload Too Large", "application/json", json, false);
+  } else if (status == 404) {
+    kaRespond(c, 404, "Not Found", "text/plain", "not found", false);
+  } else {
+    kaRespond(c, 400, "Bad Request", "text/plain", "bad request", false);
+  }
+}
+
+static void kaFinishRequest(KaClient &c) {
+  char json[160];
+  int status = processMetricsBody(c.buf, c.len, false, json, sizeof json);
+  const char *reason = status == 200 ? "OK" : (status == 413 ? "Payload Too Large" : "Bad Request");
+  kaRespond(c, status, reason, "application/json", json, c.keepAlive);
+}
+
+// Parses the complete header block in c.buf (ending at hdrEnd), then either
+// moves the request body to the front of c.buf and enters KA_BODY, finishes an
+// empty/already-complete body, or builds a 400/404/413 reply.
+static void kaParseHeaders(KaClient &c, char *hdrEnd, uint32_t now) {
+  size_t headerLen = (size_t)(hdrEnd - c.buf) + 4;
+  size_t leftover = (size_t)c.len - headerLen;
+
+  char *lineEnd = strstr(c.buf, "\r\n");
+  if (!lineEnd) {
+    kaBadRequest(c, 400);
+    return;
+  }
+  *lineEnd = '\0';
+  char *sp1 = strchr(c.buf, ' ');
+  if (!sp1) {
+    kaBadRequest(c, 400);
+    return;
+  }
+  *sp1++ = '\0';
+  char *sp2 = strchr(sp1, ' ');
+  if (!sp2) {
+    kaBadRequest(c, 400);
+    return;
+  }
+  *sp2++ = '\0';
+  const char *method = c.buf;
+  const char *path = sp1;
+  const char *version = sp2;
+  bool http11 = strcmp(version, "HTTP/1.1") == 0;
+  bool http10 = strcmp(version, "HTTP/1.0") == 0;
+  if (!http11 && !http10) {
+    kaBadRequest(c, 400);
+    return;
+  }
+
+  // hdrEnd points at the CRLF ending the last header line (and starting the
+  // "\r\n\r\n" delimiter), so it must stay intact until that line is parsed.
+  char *p = lineEnd + 2;
+  bool connClose = false;
+  bool haveLen = false;
+  size_t contentLength = 0;
+  bool bad = false;
+  while (p < hdrEnd) {
+    char *eol = strstr(p, "\r\n");
+    if (!eol || eol > hdrEnd) {
+      bad = true;
+      break;
+    }
+    *eol = '\0';
+    char *colon = strchr(p, ':');
+    if (!colon) {
+      bad = true;
+      break;
+    }
+    *colon = '\0';
+    char *val = colon + 1;
+    while (*val == ' ' || *val == '\t') val++;
+    size_t vl = strlen(val);
+    while (vl > 0 && (val[vl - 1] == ' ' || val[vl - 1] == '\t')) val[--vl] = '\0';
+    if (kaCaseEq(p, "Connection")) {
+      if (kaHasToken(val, "close")) connClose = true;
+    } else if (kaCaseEq(p, "Content-Length")) {
+      if (haveLen || !kaParseLen(val, &contentLength)) {
+        bad = true;
+        break;
+      }
+      haveLen = true;
+    } else if (kaCaseEq(p, "Transfer-Encoding")) {
+      bad = true;  // chunked bodies are not supported
+      break;
+    }
+    p = eol + 2;
+  }
+  if (bad) {
+    kaBadRequest(c, 400);
+    return;
+  }
+
+  // Only POST /metrics is served here; anything else gets 404 and closes, so
+  // no unknown request body has to be drained.
+  if (strcmp(method, "POST") != 0 || strcmp(path, "/metrics") != 0) {
+    kaBadRequest(c, 404);
+    return;
+  }
+
+  // HTTP/1.0 closes by default; HTTP/1.1 persists unless the client asked close.
+  bool keep = http11 && !connClose;
+
+  if (haveLen && contentLength > cmm::kMaxBody) {
+    kaBadRequest(c, 413);
+    return;
+  }
+  size_t target = haveLen ? contentLength : 0;
+
+  size_t take = leftover < target ? leftover : target;
+  if (take > 0) memmove(c.buf, c.buf + headerLen, take);
+  c.len = (uint16_t)take;
+  if (leftover > target) keep = false;  // pipelined extra bytes: close after the reply
+  c.bodyLen = (uint16_t)target;
+  c.keepAlive = keep;
+  c.lastActive = now;
+  if (c.len == c.bodyLen) {
+    kaFinishRequest(c);
+  } else {
+    c.state = KA_BODY;
+  }
+}
+
+// Advances one client without waiting for socket readiness.
+static void kaStep(KaClient &c, uint32_t now) {
+  if (c.fd < 0) return;
+  if ((uint32_t)(now - c.lastActive) >= KA_IDLE_MS) {
+    kaClose(c);
+    return;
+  }
+
+  if (c.state == KA_HEADER) {
+    for (;;) {
+      size_t room = (size_t)(KA_HDR_MAX - 1) - c.len;
+      if (room == 0) {
+        kaBadRequest(c, 400);  // header over the 1 KiB bound
+        return;
+      }
+      ssize_t n = recv(c.fd, c.buf + c.len, room, MSG_DONTWAIT);
+      if (n > 0) {
+        c.len += (uint16_t)n;
+        c.buf[c.len] = '\0';
+        c.lastActive = now;
+        char *end = strstr(c.buf, "\r\n\r\n");
+        if (end) {
+          kaParseHeaders(c, end, now);
+          return;
+        }
+        continue;
+      }
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+      kaClose(c);  // peer closed or socket error
+      return;
+    }
+  }
+
+  if (c.state == KA_BODY) {
+    for (;;) {
+      if (c.len >= c.bodyLen) break;
+      size_t room = (size_t)c.bodyLen - c.len;
+      ssize_t n = recv(c.fd, c.buf + c.len, room, MSG_DONTWAIT);
+      if (n > 0) {
+        c.len += (uint16_t)n;
+        c.lastActive = now;
+        continue;
+      }
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+      kaClose(c);
+      return;
+    }
+    kaFinishRequest(c);
+    return;
+  }
+
+  if (c.state == KA_SEND) {
+    while (c.respSent < c.respLen) {
+      ssize_t n = send(c.fd, c.resp + c.respSent, c.respLen - c.respSent, MSG_DONTWAIT);
+      if (n > 0) {
+        c.respSent += (uint16_t)n;
+        c.lastActive = now;
+        continue;
+      }
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+      kaClose(c);
+      return;
+    }
+    if (!c.keepAlive) {
+      kaClose(c);
+      return;
+    }
+    // Ready for the next request on the same connection.
+    c.state = KA_HEADER;
+    c.len = 0;
+    c.buf[0] = '\0';
+    c.bodyLen = 0;
+    c.respLen = 0;
+    c.respSent = 0;
+    c.lastActive = now;
+  }
+}
+
+static bool kaListenOpen(void) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return false;
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof addr);
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons(KA_PORT);
+  if (bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
+    lwip_close(fd);
+    return false;
+  }
+  if (listen(fd, KA_MAX_CLIENTS) < 0) {
+    lwip_close(fd);
+    return false;
+  }
+  fcntl(fd, F_SETFL, O_NONBLOCK);
+  kaListenFd = fd;
+  return true;
+}
+
+// Accepts pending connections (never blocks), reopens the listener if it was
+// lost, and advances every client state machine.
+static void kaService(void) {
+  if (!kaClients) return;
+  uint32_t now = millis();
+  if (kaListenFd < 0) {
+    if ((int32_t)(now - kaNextOpenTry) >= 0) {
+      kaNextOpenTry = now + 2000;
+      kaListenOpen();
+    }
+  } else {
+    for (;;) {
+      struct sockaddr_in from;
+      socklen_t flen = sizeof from;
+      int fd = accept(kaListenFd, (struct sockaddr *)&from, &flen);
+      if (fd < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EMFILE && errno != ENFILE) {
+          // Listener unusable (for example after a network restart): reopen later.
+          lwip_close(kaListenFd);
+          kaListenFd = -1;
+          kaNextOpenTry = now + 2000;
+        }
+        break;
+      }
+      int slot = -1;
+      for (int i = 0; i < KA_MAX_CLIENTS; i++) {
+        if (kaClients[i].fd < 0) {
+          slot = i;
+          break;
+        }
+      }
+      if (slot < 0) {
+        lwip_close(fd);  // all four slots busy: refuse the extra connection
+        continue;
+      }
+      fcntl(fd, F_SETFL, O_NONBLOCK);
+      KaClient &c = kaClients[slot];
+      c.fd = fd;
+      c.state = KA_HEADER;
+      c.keepAlive = false;
+      c.lastActive = now;
+      c.len = 0;
+      c.bodyLen = 0;
+      c.respLen = 0;
+      c.respSent = 0;
+      c.buf[0] = '\0';
+    }
+  }
+  for (int i = 0; i < KA_MAX_CLIENTS; i++) kaStep(kaClients[i], now);
+}
+
+static void kaInit(void) {
+  // The 4 client slots (~5.4 KiB) are allocated once here rather than in
+  // .bss, which is already tight on this no-PSRAM board.
+  kaClients = (KaClient *)malloc(sizeof(KaClient) * KA_MAX_CLIENTS);
+  if (!kaClients) {
+    Serial.println("port 81: out of memory");
+    return;
+  }
+  for (int i = 0; i < KA_MAX_CLIENTS; i++) {
+    kaClients[i].fd = -1;
+    kaClients[i].state = KA_FREE;
+  }
+  if (kaListenOpen()) {
+    Serial.println("port 81: keep-alive /metrics");
+  } else {
+    kaNextOpenTry = millis() + 2000;
+    Serial.println("port 81: listen failed, retrying");
+  }
 }
 
 // ---------------------------------------------------------------- /screen.bmp
@@ -1861,10 +2287,6 @@ static void chooseWifi(void) {
     haveWifi = true;
     return;
   }
-  if (loadWifiNamespace(LEGACY_NS)) {
-    haveWifi = true;
-    return;
-  }
 #if defined(WIFI_SSID) && defined(WIFI_PASSWORD)
   wifiSsid = WIFI_SSID;
   wifiPassword = WIFI_PASSWORD;
@@ -1876,7 +2298,7 @@ static void startMdns(void) {
   MDNS.end();
   if (MDNS.begin(HOSTNAME)) {
     MDNS.addService("http", "tcp", 80);
-    Serial.println("mDNS: crd.local");
+    Serial.printf("mDNS: %s.local\n", HOSTNAME);
   } else {
     Serial.println("mDNS: begin failed");
   }
@@ -2071,6 +2493,7 @@ void setup() {
   server.on("/api/settings", HTTP_POST, handleSettingsPost);
   server.on("/metrics", HTTP_POST, handleMetrics, handleMetricsRaw);
   server.begin();
+  kaInit();
 
   uint32_t now = millis();
   lastUiRefresh = now;
@@ -2082,6 +2505,7 @@ void setup() {
 
 void loop() {
   server.handleClient();
+  kaService();  // port 81 keep-alive /metrics, serviced every iteration
   improvPoll();
 
   // While a /screen.bmp readback is streaming, only HTTP is served and the next
@@ -2092,6 +2516,7 @@ void loop() {
   // stream ends.
   if (screenActive) {
     screenStep();
+    kaService();  // keep port 81 (and any POST /metrics) flowing during the stream
     updateWifi(millis());
     delay(3);
     return;
