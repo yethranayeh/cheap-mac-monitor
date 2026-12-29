@@ -188,6 +188,43 @@ static lv_color_t frozenValueDim(void) {
   return themeLight ? lv_color_hex(0x3f3f46) : lv_color_hex(0xd4d4d8);
 }
 
+// Flood semantic state tones: 1 = warning (amber), 2 = critical (red).
+// Normal data keeps the active blue palette; held data keeps the quiet zinc one.
+static lv_color_t stateInk(int level) {
+  if (level == 1) return amberSolid();
+  if (level == 2) return themeLight ? lv_color_hex(0xe7000b) : lv_color_hex(0xff6467);
+  return activePalette()->foreground;
+}
+
+static lv_color_t stateRampColor(int level, int i) {
+  if (level == 1) {
+    if (themeLight) {
+      return i == 0 ? lv_color_hex(0xf59e0b)
+                    : (i == 1 ? lv_color_hex(0xd97706) : lv_color_hex(0xb45309));
+    }
+    return i == 0 ? lv_color_hex(0xfde68a)
+                  : (i == 1 ? lv_color_hex(0xfbbf24) : lv_color_hex(0xd97706));
+  }
+  if (level == 2) {
+    if (themeLight) {
+      return i == 0 ? lv_color_hex(0xff6467)
+                    : (i == 1 ? lv_color_hex(0xe7000b) : lv_color_hex(0xc10007));
+    }
+    return i == 0 ? lv_color_hex(0xffa2a2)
+                  : (i == 1 ? lv_color_hex(0xff6467) : lv_color_hex(0xe7000b));
+  }
+  int k = i & 1;
+  if (k == 0) return activePalette()->chart[0];
+  if (k == 1) return activePalette()->chart[1];
+  return activePalette()->chart[2];
+}
+
+static lv_color_t stateBarColor(int level) {
+  if (level == 1) return themeLight ? lv_color_hex(0xd97706) : lv_color_hex(0xf59e0b);
+  if (level == 2) return themeLight ? lv_color_hex(0xe7000b) : lv_color_hex(0xef4444);
+  return activePalette()->primary;
+}
+
 // Header
 static lv_obj_t *statusLabel;
 static lv_obj_t *themeBtnIcon;
@@ -207,6 +244,7 @@ enum { CHART_CPU = 0, CHART_MEM, CHART_DISK, CHART_NET, CHART_COUNT };
 static int32_t chartYMax[CHART_COUNT] = {1000, 100, 1000, 1000};
 // CPU card
 static lv_obj_t *cpuValueLabel;
+static lv_obj_t *cpuStateLabel;
 static lv_obj_t *cpuChart;
 static lv_obj_t *coreBars[cmm::kMaxCores];
 // MEM card
@@ -219,9 +257,13 @@ static int uiMemLevel = -1;
 // DISK card
 static lv_obj_t *diskValueLabel;
 static lv_obj_t *diskWLabel;
+static lv_obj_t *diskStateLabel;
 static lv_obj_t *diskChart;
 static lv_obj_t *diskFreeBar;
 static lv_obj_t *diskFreeLabel;
+// Flood live state levels per card: 0 normal, 1 warning, 2 critical.
+static int uiCpuLevel = 0;
+static int uiDiskLevel = 0;
 // NET card
 static lv_obj_t *netValueLabel;
 static lv_obj_t *netTxLabel;
@@ -374,21 +416,24 @@ static void loadTheme(void) {
 }
 
 // Colour that is not theme-styled (chart series, bar fills, stacked segments,
-// level label) is set locally, so it must be re-applied on every theme switch.
+// labels, heroes) is set locally, so it must be re-applied on every theme or
+// live/held change. MEM level label: warning amber, critical red, else muted.
 static void setLevelLabelColor(int level) {
   if (!memLevelLabel) return;
-  const lv_theme_shadcn_palette_t *pal = activePalette();
-  lv_color_t c = (level == 1 || level == 2) ? pal->destructive : pal->muted_fg;
+  lv_color_t c = (level == 1 || level == 2) ? stateInk(level) : activePalette()->muted_fg;
   lv_obj_set_style_text_color(memLevelLabel, c, 0);
 }
 
-// Bar indicators (per-core cells, disk free space) use the theme's primary
-// fill. While frozen a local indicator override gives them the quiet primary;
-// on recovery the override is removed so the theme fill applies again.
-static void setBarFillQuiet(lv_obj_t *bar, bool quiet) {
+// Bar indicators (per-core cells, disk free space): blue primary normal, the
+// state bar colour when that card is warning/critical live, and quiet zinc
+// while frozen. Normal live removes the local override so the theme primary
+// applies again.
+static void applyBarFill(lv_obj_t *bar, int level) {
   if (!bar) return;
-  if (quiet) {
+  if (uiFrozen) {
     lv_obj_set_style_bg_color(bar, quietPalette()->primary, LV_PART_INDICATOR);
+  } else if (level == 1 || level == 2) {
+    lv_obj_set_style_bg_color(bar, stateBarColor(level), LV_PART_INDICATOR);
   } else {
     lv_obj_remove_local_style_prop(bar, LV_STYLE_BG_COLOR, LV_PART_INDICATOR);
   }
@@ -496,42 +541,88 @@ static void themeIconDrawCb(lv_event_t *e) {
   lv_draw_rect(layer, &rd, &c);
 }
 
+// Applies Flood's per-card state colours to every widget whose colour is set
+// locally (not by the global theme): MEM segments, bar fills, heroes, DISK
+// lines/caption and state words. Safe to call on each sample refresh and on
+// theme/frozen transitions; it does not invalidate the sparklines.
+static void applyCardToneStyles(void) {
+  const lv_theme_shadcn_palette_t *pal = activePalette();
+
+  // MEM stacked bar: blue ramp normal, state ramp live, quiet zinc held.
+  for (int i = 0; i < 3; i++) {
+    if (!memSeg[i]) continue;
+    lv_color_t c;
+    if (uiFrozen) {
+      c = quietPalette()->chart[i];
+    } else if (uiMemLevel == 1 || uiMemLevel == 2) {
+      c = stateRampColor(uiMemLevel, i);
+    } else {
+      c = pal->chart[i];
+    }
+    lv_obj_set_style_bg_color(memSeg[i], c, 0);
+  }
+
+  // Bars: CPU cores follow the CPU state; the DISK free bar follows DISK.
+  for (int i = 0; i < cmm::kMaxCores; i++) applyBarFill(coreBars[i], uiCpuLevel);
+  applyBarFill(diskFreeBar, uiDiskLevel);
+
+  // 24 px heroes: state ink live, value-dim held, foreground normal.
+  lv_obj_t *heroes[2] = {cpuValueLabel, memValueLabel};
+  int heroLevels[2] = {uiCpuLevel, (uiMemLevel == 1 || uiMemLevel == 2) ? uiMemLevel : 0};
+  for (int i = 0; i < 2; i++) {
+    if (!heroes[i]) continue;
+    if (uiFrozen) {
+      lv_obj_set_style_text_color(heroes[i], frozenValueDim(), 0);
+    } else if (heroLevels[i] > 0) {
+      lv_obj_set_style_text_color(heroes[i], stateInk(heroLevels[i]), 0);
+    } else {
+      lv_obj_remove_local_style_prop(heroes[i], LV_STYLE_TEXT_COLOR, 0);
+    }
+  }
+
+  // DISK R/W lines: state ink live only; held returns to the card foreground.
+  lv_obj_t *diskRates[2] = {diskValueLabel, diskWLabel};
+  for (int i = 0; i < 2; i++) {
+    if (!diskRates[i]) continue;
+    if (!uiFrozen && uiDiskLevel > 0) {
+      lv_obj_set_style_text_color(diskRates[i], stateInk(uiDiskLevel), 0);
+    } else {
+      lv_obj_remove_local_style_prop(diskRates[i], LV_STYLE_TEXT_COLOR, 0);
+    }
+  }
+
+  // Free caption keeps its state hue while held (small label rule).
+  if (diskFreeLabel) {
+    if (uiDiskLevel > 0) {
+      lv_obj_set_style_text_color(diskFreeLabel, stateInk(uiDiskLevel), 0);
+    } else {
+      lv_obj_remove_local_style_prop(diskFreeLabel, LV_STYLE_TEXT_COLOR, 0);
+    }
+  }
+
+  // State words keep their hue while held; normal state hides them in the
+  // update functions and leaves their local colour unused.
+  if (cpuStateLabel && uiCpuLevel > 0) {
+    lv_obj_set_style_text_color(cpuStateLabel, stateInk(uiCpuLevel), 0);
+  }
+  if (diskStateLabel && uiDiskLevel > 0) {
+    lv_obj_set_style_text_color(diskStateLabel, stateInk(uiDiskLevel), 0);
+  }
+  setLevelLabelColor(uiMemLevel);
+}
+
 static void applyPaletteToWidgets(const lv_theme_shadcn_palette_t *pal) {
-  // Sparklines read their colors from activePalette() (or quietPalette() while
-  // frozen) at draw time; redraw them now so a theme or state change shows
-  // immediately.
+  // Sparklines read the active/quiet palette and the card state levels at draw
+  // time; redraw them now so a theme or live/held change shows immediately.
   if (cpuChart) lv_obj_invalidate(cpuChart);
   if (memChart) lv_obj_invalidate(memChart);
   if (diskChart) lv_obj_invalidate(diskChart);
   if (netChart) lv_obj_invalidate(netChart);
   if (themeBtnIcon) lv_obj_invalidate(themeBtnIcon);
-  // Bars (per-core cells, disk free space) use the theme bar styles, so the
-  // palette switch restyles their track and primary fill on its own.
   if (memBar) lv_obj_set_style_bg_color(memBar, pal->muted, 0);
-  const lv_theme_shadcn_palette_t *segPal = uiFrozen ? quietPalette() : pal;
-  for (int i = 0; i < 3; i++) {
-    if (memSeg[i]) lv_obj_set_style_bg_color(memSeg[i], segPal->chart[i], 0);
-  }
-  for (int i = 0; i < cmm::kMaxCores; i++) setBarFillQuiet(coreBars[i], uiFrozen);
-  setBarFillQuiet(diskFreeBar, uiFrozen);
-  // Hero values (H2) go value-dim while frozen; live inherits card foreground.
-  if (cpuValueLabel) {
-    if (uiFrozen) {
-      lv_obj_set_style_text_color(cpuValueLabel, frozenValueDim(), 0);
-    } else {
-      lv_obj_remove_local_style_prop(cpuValueLabel, LV_STYLE_TEXT_COLOR, 0);
-    }
-  }
-  if (memValueLabel) {
-    if (uiFrozen) {
-      lv_obj_set_style_text_color(memValueLabel, frozenValueDim(), 0);
-    } else {
-      lv_obj_remove_local_style_prop(memValueLabel, LV_STYLE_TEXT_COLOR, 0);
-    }
-  }
+  applyCardToneStyles();
   if (holdFrame) lv_obj_set_style_border_color(holdFrame, amberSolid(), 0);
   styleStatusChip(uiFrozen);
-  setLevelLabelColor(uiMemLevel);
 }
 
 // Applies the palette for themeLight and logs it. LVGL only, so runs on the loop task.
@@ -597,6 +688,22 @@ static lv_obj_t *makeCard(lv_obj_t *scr, int x, int y, int w, int h) {
   return card;
 }
 
+// Live Flood state for a chart's card: CPU/MEM/DISK follow their card state,
+// NET is always normal. Zero while frozen so the quiet palette applies.
+static int chartLevel(int id) {
+  if (uiFrozen) return 0;
+  switch (id) {
+    case CHART_CPU:
+      return uiCpuLevel;
+    case CHART_MEM:
+      return (uiMemLevel == 1 || uiMemLevel == 2) ? uiMemLevel : 0;
+    case CHART_DISK:
+      return uiDiskLevel;
+    default:
+      return 0;
+  }
+}
+
 // Draws one sparkline: faint grid, then a 2 px line per series. The 300
 // slots are mapped to the widget width so each pixel column holds 2-3
 // contiguous slots and is drawn at their maximum; columns with no value are
@@ -610,6 +717,7 @@ static void sparkDrawCb(lv_event_t *e) {
   if (!obj || !layer || id < 0 || id >= CHART_COUNT) return;
 
   const lv_theme_shadcn_palette_t *pal = uiFrozen ? quietPalette() : activePalette();
+  const int level = chartLevel(id);
   const int32_t *ser[2] = {NULL, NULL};
   int nSeries = 1;
   switch (id) {
@@ -662,7 +770,14 @@ static void sparkDrawCb(lv_event_t *e) {
   for (int s = 0; s < nSeries; s++) {
     const int32_t *a = ser[s];
     if (!a) continue;
-    const lv_color_t color = pal->chart[s & 1];
+    lv_color_t color;
+    if (uiFrozen) {
+      color = pal->chart[s & 1];
+    } else if (level > 0) {
+      color = stateRampColor(level, s);
+    } else {
+      color = activePalette()->chart[s & 1];
+    }
     lv_draw_line_dsc_t ld;
     lv_draw_line_dsc_init(&ld);
     ld.base.layer = layer;
@@ -799,6 +914,8 @@ static void buildUI(void) {
   // ---- CPU card (top-left)
   cpuCard = makeCard(scr, CARD_X1, CARD_TOP_Y, CARD_W, CARD_TOP_H);
   makeLabel(cpuCard, LV_THEME_SHADCN_TEXT_MUTED, 0, 0, "CPU");
+  cpuStateLabel = makeRightLabel(cpuCard, LV_THEME_SHADCN_TEXT_MUTED, 0, "");
+  lv_obj_add_flag(cpuStateLabel, LV_OBJ_FLAG_HIDDEN);
   cpuValueLabel = makeLabel(cpuCard, LV_THEME_SHADCN_TEXT_H1, 0, 13, "-");
   cpuChart = makeSpark(cpuCard, 0, 41, CARD_CONTENT_W, 36, CHART_CPU);
   for (int i = 0; i < cmm::kMaxCores; i++) coreBars[i] = makeCoreBar(cpuCard, i);
@@ -818,6 +935,8 @@ static void buildUI(void) {
   // ---- DISK card (bottom-left)
   diskCard = makeCard(scr, CARD_X1, CARD_BOT_Y, CARD_W, CARD_BOT_H);
   makeLabel(diskCard, LV_THEME_SHADCN_TEXT_MUTED, 0, 0, "DISK");
+  diskStateLabel = makeRightLabel(diskCard, LV_THEME_SHADCN_TEXT_MUTED, 0, "");
+  lv_obj_add_flag(diskStateLabel, LV_OBJ_FLAG_HIDDEN);
   diskValueLabel = makeLabel(diskCard, LV_THEME_SHADCN_TEXT_H4, 0, 12, "R -");
   diskWLabel = makeLabel(diskCard, LV_THEME_SHADCN_TEXT_SMALL, 0, 29, "W -");
   diskChart = makeSpark(diskCard, 0, 44, CARD_CONTENT_W, 24, CHART_DISK);
@@ -990,13 +1109,29 @@ static bool allocHist(void) {
 static void updateCpuCard(const cmm::MetricsSample &s) {
   const uint32_t f = s.flags;
   char buf[32];
+  int level = 0;
   if (f & cmm::kCpuTotal) {
     snprintf(buf, sizeof buf, "%u.%u%%", (unsigned)(s.cpu_total_x10 / 10),
              (unsigned)(s.cpu_total_x10 % 10));
+    if (s.cpu_total_x10 >= 950) {
+      level = 2;
+    } else if (s.cpu_total_x10 >= 800) {
+      level = 1;
+    }
   } else {
     snprintf(buf, sizeof buf, "-");
   }
   lv_label_set_text(cpuValueLabel, buf);
+  uiCpuLevel = level;
+  if (cpuStateLabel) {
+    if (level == 0) {
+      lv_label_set_text(cpuStateLabel, "");
+      lv_obj_add_flag(cpuStateLabel, LV_OBJ_FLAG_HIDDEN);
+    } else {
+      lv_label_set_text(cpuStateLabel, level == 1 ? "warning" : "critical");
+      lv_obj_remove_flag(cpuStateLabel, LV_OBJ_FLAG_HIDDEN);
+    }
+  }
 
   // Per-core strip: single row of up to 32 cells. cellW = min(12, floor((144 -
   // (n-1)*2) / n)) so 10 cores give 12x12 cells 14 px apart and more cores
@@ -1055,7 +1190,6 @@ static void updateMemCard(const cmm::MetricsSample &s) {
   }
   lv_label_set_text(memLevelLabel, buf);
   uiMemLevel = level;
-  setLevelLabelColor(level);
 
   bool appOk = (f & cmm::kMemApp) != 0;
   bool wiredOk = (f & cmm::kMemWired) != 0;
@@ -1104,14 +1238,31 @@ static void updateDiskCard(const cmm::MetricsSample &s) {
 
   bool freeOk = (f & cmm::kDiskFree) != 0;
   bool totOk = (f & cmm::kDiskTotal) != 0;
+  int level = 0;
   uint32_t pct = 0;
   if (freeOk && totOk && s.disk_total > 0) {
+    // Flood thresholds: free < 5% critical, < 10% warning (exact fractions).
+    if (s.disk_free * 20ULL < s.disk_total) {
+      level = 2;
+    } else if (s.disk_free * 10ULL < s.disk_total) {
+      level = 1;
+    }
     if (s.disk_free >= s.disk_total) {
       pct = 100;
     } else {
       pct = (uint32_t)((s.disk_free * 100ULL) / s.disk_total);
     }
     if (pct > 100) pct = 100;
+  }
+  uiDiskLevel = level;
+  if (diskStateLabel) {
+    if (level == 0) {
+      lv_label_set_text(diskStateLabel, "");
+      lv_obj_add_flag(diskStateLabel, LV_OBJ_FLAG_HIDDEN);
+    } else {
+      lv_label_set_text(diskStateLabel, level == 1 ? "warning" : "critical");
+      lv_obj_remove_flag(diskStateLabel, LV_OBJ_FLAG_HIDDEN);
+    }
   }
   lv_bar_set_value(diskFreeBar, (int32_t)pct, LV_ANIM_OFF);
 
@@ -1147,6 +1298,7 @@ static void updateOverviewLabels(const cmm::MetricsSample &s) {
   updateMemCard(s);
   updateDiskCard(s);
   updateNetCard(s);
+  applyCardToneStyles();
 }
 
 // Refills all 6 external 300-point arrays from the last 5 minutes of the

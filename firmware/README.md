@@ -182,12 +182,27 @@ Receiver state details:
   Once online again all local styles are removed and the label returns to the
   plain muted label right-aligned at (right edge 286, y=2) showing "Online".
 - Palette: zinc base with blue accent, dark (default) and light palettes built
-  with `lv_theme_shadcn_palette_make` (base zinc, accent blue). Switching the
-  theme updates the theme, chart series colors, bar fills, stacked segments
-  and the destructive level label. Quiet zinc palette copies (`palQuietDark`,
-  `palQuietLight`) carry the held-state colours for the card contents; the
-  global theme always stays on the normal dark/light palette so the header,
-  surfaces and theme button keep the blue accent.
+  with `lv_theme_shadcn_palette_make` (base zinc, accent blue). The Flood tone
+  rule is: blue = normal data (the shipped blue chart ramp and primary bars),
+  amber = warning, red = critical, grey = held data / tracks / grid. Normal
+  live cards keep the blue palette; a warning or critical card applies its
+  state colours to every data mark in that card while its surface and border
+  stay zinc. Quiet zinc palette copies (`palQuietDark`, `palQuietLight`) carry
+  the held-state colours for the card contents; the global theme always stays
+  on the normal dark/light palette so the header, surfaces and theme button
+  keep the blue accent.
+  - State rules: MEM from native `mem_level` (1 warning, 2 critical); CPU
+    total >= 80.0% warning, >= 95.0% critical (`cpu_total_x10` >= 800 / 950);
+    DISK free fraction over total < 10% warning, < 5% critical when free and
+    total are available and `total > 0` (exact fractions, not the floored bar
+    percentage); NET has no risky state and stays blue; unavailable values get
+    no warning or critical state.
+  - State ink: warning `#fbbf24` dark / `#b45309` light; critical `#ff6467`
+    dark / `#e7000b` light. State ramp c0/c1/c2: warning `#fde68a`, `#fbbf24`,
+    `#d97706` dark / `#f59e0b`, `#d97706`, `#b45309` light; critical `#ffa2a2`,
+    `#ff6467`, `#e7000b` dark / `#ff6467`, `#e7000b`, `#c10007` light. State bar
+    fills: warning `#f59e0b` dark / `#d97706` light; critical `#ef4444` dark /
+    `#e7000b` light.
   - Quiet dark: chart `chart[0..2]` `#a1a1aa`, `#71717b`, `#52525c`; primary
     `#52525c`; hero value-dim `#d4d4d8`.
   - Quiet light: chart `chart[0..2]` `#71717b`, `#52525c`, `#3f3f46`; primary
@@ -221,16 +236,17 @@ that content box (card top-left + 5 px border/pad):
   Entering held from online plays a one-shot ~320 ms flash (opacity 0 ->
   cover, transform scale 1.012 -> 1.0, cubic-bezier 0.23/1/0.32/1); age ticks
   and theme switches do not replay it. While held, inside the cards only:
-  sparkline chart series and MEM stacked segments use the quiet zinc series,
-  bar fills (per-core cells, disk free-space bar) use the quiet primary, and
-  the CPU/MEM 24 px hero values use value-dim. DISK/NET 16 px headlines, small
-  labels and the MEM level label (destructive for warning/critical) keep their
-  live colours; surfaces, header, theme button and labels keep live colours
-  too. The next accepted POST restores the exact live look: frame hidden, chip
-  styling removed, "Online", and normal series, bar and hero colours. A theme
-  switch while held re-applies the held colours for the new theme without
-  replaying the flash. The receiver itself is unchanged (`online=false` at
-  3000 ms) and waiting -> online works as before.
+  sparkline chart series and MEM stacked segments drop any state hue to the
+  quiet zinc series, bar fills (per-core cells, disk free-space bar) use the
+  quiet primary, and the CPU/MEM 24 px hero values use value-dim; DISK R/W
+  lines return to the normal foreground. State words, the MEM level label
+  (warning amber, critical red) and the free caption keep their live hue;
+  surfaces, header, theme button and labels keep live colours too. The next
+  accepted POST restores the exact live Flood look: frame hidden, chip
+  styling removed, "Online", and normal or state series, bar and hero colours.
+  A theme switch while held re-applies the held colours for the new theme
+  without replaying the flash. The receiver itself is unchanged
+  (`online=false` at 3000 ms) and waiting -> online works as before.
 
 ### Sparkline charts and history window
 
@@ -251,9 +267,10 @@ that content box (card top-left + 5 px border/pad):
 - Gap semantics: a missing slot or an unavailable series in a slot is
   `LV_CHART_POINT_NONE` and is never zero-filled. A measured zero plots at the
   bottom row inside the chart.
-- Rendering: the draw callback reads the active palette at draw time (the
-  quiet palette while held; series colors `chart[0]`/`chart[1]`, faint
-  `border` grid lines at top, middle and bottom), maps the 300 slots to the
+- Rendering: the draw callback reads the active palette and card state at draw
+  time (blue `chart[0]`/`chart[1]` normal live; the card's state ramp c0/c1
+  while warning/critical live; the quiet palette while held; faint `border`
+  grid lines at top, middle and bottom), maps the 300 slots to the
   pixel columns of the widget width (at
   144 px, column `x` covers slots
   `iStart = (x*300 + 143) / 144` through
@@ -271,18 +288,24 @@ that content box (card top-left + 5 px border/pad):
 - Charts are refilled and invalidated (`lv_obj_invalidate`) when a new sample
   is accepted, on an online transition, and on a theme switch; not on every
   loop iteration. `applyPaletteToWidgets` invalidates the four chart objects,
-  and also runs on held/online transitions and theme switches while held so
-  the quiet or live colours show immediately.
+  and also runs on held/online transitions and theme switches so the quiet or
+  live colours show immediately. `applyCardToneStyles` applies the Flood state
+  colours to the other card widgets on each sample refresh and on palette or
+  held/online transitions without invalidating the charts.
 
 ### Cards
 
 Positions are inside the card content box (see Layout).
-- CPU (top-left): muted title "CPU" at (0,0); 24 px hero value at (0,13) from
-  `cpu_total_x10` with one decimal (for example `70.3%`, `-` when
-  unavailable; theme H1 role, foreground colour); CPU total history chart
-  144x36 at (0,41) with fixed 0-100% scale. Per-core strip at y=83, height 12:
-  a single row of up to 32 cells, one cell per core (vertical muted track with
-  primary fill proportional to 0..100). Cell width is
+- CPU (top-left): muted title "CPU" at (0,0); 12 px state word right-aligned
+  in the 144 px content box at y=0 (`warning` or `critical` in state ink,
+  hidden when normal); 24 px hero value at (0,13) from `cpu_total_x10` with
+  one decimal (for example `70.3%`, `-` when unavailable; theme H1 role,
+  foreground normal, state ink in warning/critical live, value-dim held); CPU
+  total history chart 144x36 at (0,41) with fixed 0-100% scale (blue normal,
+  state c0 warning/critical live, quiet grey held). Per-core strip at y=83,
+  height 12: a single row of up to 32 cells, one cell per core (vertical muted
+  track with fill proportional to 0..100; primary blue normal, state bar fill
+  warning/critical live, quiet primary held). Cell width is
   `cellW = min(12, floor((144 - (n-1)*2) / n))` for `n = core_count` (clamped
   to 1..32), cell `k` at `x = k*(cellW + 2)`; 10 cores give 12x12 cells 14 px
   apart and more cores shrink to fit one row (32 cores -> 2 px cells). A
@@ -290,28 +313,36 @@ Positions are inside the card content box (see Layout).
   and the strip is hidden when cores are unavailable. Cells have no numeric
   labels. No "N cores" label and no scale label.
 - MEM (top-right): muted title "MEM" at (0,0); 24 px hero value at (0,13)
-  (`mem_pct`, theme H1 role, foreground colour); level name at right-aligned
-  y=19 in the 144 px content box: `normal`, `warning` or `critical` (level
-  0/1/2; normal muted, warning and critical destructive, `-` when
-  unavailable); memory pressure history chart 144x28 at (0,41) with fixed Y
-  0..100; a 144x10 stacked bar at (0,74) for app/wired/compressed using
-  palette `chart[0..2]`, normalized by the sum of available values (a missing
-  field adds 0 width; all missing or all zero leaves the bar empty, with no
-  fake data). No scale label and no legend lines: the app/wired, comp and
-  swap text lines and their formatting code are gone.
-- DISK (bottom-left): muted title "DISK" at (0,0); 16 px headline
-  `R <rate>` at (0,12) from `disk_r`; 12 px line `W <rate>` at (0,29) from
-  `disk_w`; read/write history chart 144x24 at (0,44) (2 series, gap-aware,
-  adaptive Y scale); free-space bar 144x6 at (0,71) whose fill is the free
-  fraction `free/total` clamped to 0..100% (no fill when `total == 0` or
-  either value is missing, never 0/0); 12 px caption at (0,78)
-  `free <free> of <total>` when `total > 0`, else `free <free>` or `free -`.
-  No ops/s label and no scale label.
+  (`mem_pct`; foreground normal, state ink warning/critical live, value-dim
+  held); level name at right-aligned y=19 in the 144 px content box: `normal`,
+  `warning` or `critical` (level 0/1/2; normal muted, warning amber, critical
+  red, `-` when unavailable; keeps its hue while held); memory pressure
+  history chart 144x28 at (0,41) with fixed Y 0..100 (blue normal, state c0
+  warning/critical live, quiet grey held); a 144x10 stacked bar at (0,74) for
+  app/wired/compressed using palette `chart[0..2]` normal, the state ramp
+  c0/c1/c2 while warning/critical live and the quiet ramp while held,
+  normalized by the sum of available values (a missing field adds 0 width; all
+  missing or all zero leaves the bar empty, with no fake data). No scale label
+  and no legend lines: the app/wired, comp and swap text lines and their
+  formatting code are gone.
+- DISK (bottom-left): muted title "DISK" at (0,0); 12 px state word
+  right-aligned at y=0 (`warning`/`critical` in state ink, hidden normal);
+  16 px headline `R <rate>` at (0,12) from `disk_r`; 12 px line `W <rate>` at
+  (0,29) from `disk_w` (both foreground normal and held, state ink
+  warning/critical live); read/write history chart 144x24 at (0,44) (2 series
+  using blue chart[0]/chart[1] normal, state c0/c1 warning/critical live, quiet
+  grey held; gap-aware, adaptive Y scale); free-space bar 144x6 at (0,71)
+  whose fill is the free fraction `free/total` clamped to 0..100% (primary
+  blue normal, state bar fill warning/critical live, quiet primary held; no
+  fill when `total == 0` or either value is missing, never 0/0); 12 px caption
+  at (0,78) `free <free> of <total>` when `total > 0`, else `free <free>` or
+  `free -` (foreground normal, state ink warning/critical live and held). No
+  ops/s label and no scale label.
 - NET (bottom-right): muted title "NET" at (0,0); 16 px headline
   `RX <rate>` at (0,12) from `net_rx`; 12 px line `TX <rate>` at (0,29) from
   `net_tx`; receive/transmit history chart 144x34 at (0,44) (2 series,
-  gap-aware, adaptive Y scale). The interface label and the pkts/s footer are
-  gone, as is the scale label.
+  gap-aware, adaptive Y scale; blue normal, quiet grey held; no risky state).
+  The interface label and the pkts/s footer are gone, as is the scale label.
 
 ### Adaptive scale and formatting
 
@@ -337,12 +368,15 @@ Positions are inside the card content box (see Layout).
   `1.2M`, `12M`, `123M`, `1.2G`, `12G`, `123G`, `1.2T`, `12T`, `123T`, `1.2P`,
   `9.0P`; 999.6M rounds to `1.0G`, 12.345G to `12G`, and 2^53 to `9.0P`).
 - Missing values everywhere show an ASCII `-`, never 0.
-- Sparklines use palette `chart[0..]` series colors, the memory stacked bar
-  uses `chart[0..2]`, and bars (per-core cells, free-space bar) use the theme
-  bar track and primary fill. While held, sparklines and the memory stacked
-  bar read the quiet palette `chart[0..2]`, bars use the quiet primary fill,
-  and the CPU/MEM hero values use value-dim; everything else keeps its live
-  colour.
+- Sparklines use palette `chart[0..]` series colours normal live; a warning
+  or critical card uses its state ramp c0/c1 instead (Flood), and MEM's
+  stacked bar uses the state ramp c0/c1/c2. Bars (per-core cells, free-space
+  bar) use the theme bar track and primary fill normal, the state bar fill
+  warning/critical live. While held, sparklines and the memory stacked bar
+  read the quiet palette `chart[0..2]`, bars use the quiet primary fill, the
+  CPU/MEM hero values use value-dim, and DISK R/W lines use the normal
+  foreground; state words, MEM level label and free caption keep their live
+  hue.
 
 ## Trying it
 
